@@ -59,7 +59,7 @@ rmcp = { version = "2.2", features = ["server", "transport-io"], optional = true
 schemars = { version = "0.8", optional = true }
 exmex = "0.21"
 versions = "8.0.1"
-base64 = "0.22.1"
+base64 = "0.23.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 aya = "0.14"
