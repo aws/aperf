@@ -7,13 +7,16 @@ use crate::profiling::symbols::vdso_symbols::read_vdso_elf_data;
 use crate::profiling::symbols::{Symbol, VDSO_ELF_FILE_PATH};
 use crate::profiling::FrameType;
 use log::{debug, error, warn};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 
 #[derive(Default)]
 pub struct SymbolResolver {
     /// Store and resolve an instruction address into a file offset within an ELF file.
-    mmap_resolver: MmapResolver,
+    mmap_resolver: MmapResolver<String>,
+    /// Cache the list of PIDs that have MMAP-ed a file path. It is used during the fallback of
+    /// reading the file from a process's root file system exposed by the Kernel.
+    file_path_pids_cache: HashMap<String, HashSet<i32>>,
     /// Store all ELF files' Build-IDs to help locate the original ELF file.
     elf_build_ids: ElfBuildIds,
     /// All ELF symbol tables mapped to ELF file paths.
@@ -77,24 +80,37 @@ impl SymbolResolver {
     ) {
         if pid == -1 {
             self.mmap_resolver
-                .add_kernel_mmap(start_addr, len, page_offset, filename)
+                .handle_kernel_mmap(start_addr, len, page_offset, filename)
         } else {
+            self.file_path_pids_cache
+                .entry(filename.clone())
+                .or_insert_with(|| HashSet::new())
+                .insert(pid);
+
             self.mmap_resolver
-                .add_mmap(pid, start_addr, len, page_offset, filename);
+                .handle_mmap(pid, start_addr, len, page_offset, filename);
         }
+    }
+
+    /// Retrieves the list of PIDs that have MMAP-ed the file path.
+    fn get_file_path_pids(&self, file_path: &str) -> Vec<i32> {
+        self.file_path_pids_cache
+            .get(file_path)
+            .map(|pids| pids.into_iter().map(|pid| *pid).collect())
+            .unwrap_or(Vec::new())
     }
 
     /// Update the MMAP table when a process is forked - its parent's MMAP tables
     /// should be inherited, until the process is exec'd and receives its own MMAP events.
     pub fn handle_forked_process_mmap(&mut self, ppid: i32, pid: i32) {
-        self.mmap_resolver.fork_process(ppid, pid);
+        self.mmap_resolver.handle_fork(ppid, pid);
         self.jit_symbol_tables.remove(&pid);
     }
 
     /// Handle the case where a process execs - its previous address space and JIT
     /// symbols no longer apply to the new image.
     pub fn handle_exec(&mut self, pid: i32) {
-        self.mmap_resolver.handle_exec_process(pid);
+        self.mmap_resolver.handle_exec(pid);
         self.jit_symbol_tables.remove(&pid);
     }
 
@@ -279,7 +295,7 @@ impl SymbolResolver {
                 // In case the process has exited, retrieve the list of PIDs that have MMAP-ed
                 // this file path and access through their file system, in case one of them is
                 // still running.
-                for sibling_pid in self.mmap_resolver.get_file_path_pids(elf_file_path) {
+                for sibling_pid in self.get_file_path_pids(elf_file_path) {
                     if sibling_pid != pid {
                         let sibling_process_fs_path =
                             format!("/proc/{}/root{}", sibling_pid, elf_file_path);

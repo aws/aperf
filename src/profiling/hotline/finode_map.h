@@ -5,7 +5,8 @@
 #include "btree.h"
 #include "perf_interface.h"
 
-/// @brief Utility structure to package all inode information for a file.
+/// @brief Utility structure to package all inode information for a file. Must match Finode in
+/// src/profiling/hotline/mmap_resolver_ffi.rs.
 typedef struct finode {
   uint32_t maj;
   uint32_t min;
@@ -23,6 +24,6 @@ typedef struct finode_map_entry {
 } finode_map_entry_t;
 
 void init_finode_map();
-void insert_finode_entry(mmap2_record_t *record);
+void insert_finode_entry(finode_t finode, const char *filename);
 
 extern struct btree *finode_map;

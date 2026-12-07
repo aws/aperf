@@ -79,22 +79,22 @@ void test_parse_lat_map_entry() {
   finode_t finode = {.ino = 200, .maj = 3, .min = 4, .ino_generation = 5};
   uint64_t offset = 2000;
   lat_map_entry_t entry = {0};
-  spe_record_raw_t record = {0};
+  spe_record_raw_t sample = {0};
 
   parse_lat_map_entry(NULL, &entry, &finode, offset);
   assert(entry.total_latency == 0);
 
-  parse_lat_map_entry(&record, NULL, &finode, offset);
-  parse_lat_map_entry(&record, &entry, NULL, offset);
+  parse_lat_map_entry(&sample, NULL, &finode, offset);
+  parse_lat_map_entry(&sample, &entry, NULL, offset);
 
   // Test L1 data source with L1-bound latency
-  record.total_lat = 100;
-  record.issue_lat = 60;
-  record.x_lat = 20;
-  record.data_source = DATA_SOURCE_L1;
-  record.events_packet = AUX_EVENT_RETIRED;
+  sample.total_lat = 100;
+  sample.issue_lat = 60;
+  sample.x_lat = 20;
+  sample.data_source = DATA_SOURCE_L1;
+  sample.events_packet = AUX_EVENT_RETIRED;
 
-  parse_lat_map_entry(&record, &entry, &finode, offset);
+  parse_lat_map_entry(&sample, &entry, &finode, offset);
 
   assert(entry.finode.ino == 200);
   assert(entry.total_latency == 100);
@@ -106,49 +106,49 @@ void test_parse_lat_map_entry() {
   assert(entry.l1.l2_bound_bin == 1);
 
   // Test DRAM data source with DRAM-bound latency
-  spe_record_raw_t dram_record = {0};
-  dram_record.total_lat = 500;
-  dram_record.issue_lat = 50;
-  dram_record.x_lat = 30;
-  dram_record.data_source = DATA_SOURCE_DRAM;
+  spe_record_raw_t dram_sample = {0};
+  dram_sample.total_lat = 500;
+  dram_sample.issue_lat = 50;
+  dram_sample.x_lat = 30;
+  dram_sample.data_source = DATA_SOURCE_DRAM;
 
   lat_map_entry_t dram_entry = {0};
-  parse_lat_map_entry(&dram_record, &dram_entry, &finode, offset);
+  parse_lat_map_entry(&dram_sample, &dram_entry, &finode, offset);
 
   assert(dram_entry.dram.dram_bound_bin == 1);  // execution_latency = 420, > 200
   assert(dram_entry.dram.l1_bound_bin == 0);
   assert(dram_entry.dram.l2_bound_bin == 0);
   assert(dram_entry.dram.l3_bound_bin == 0);
 
-  // Test saturated record
-  spe_record_raw_t saturated_record = {0};
-  saturated_record.issue_lat = AUX_PACKET_SATURATED;
-  saturated_record.total_lat = 200;
+  // Test saturated sample
+  spe_record_raw_t saturated_sample = {0};
+  saturated_sample.issue_lat = AUX_PACKET_SATURATED;
+  saturated_sample.total_lat = 200;
 
   lat_map_entry_t saturated_entry = {0};
-  parse_lat_map_entry(&saturated_record, &saturated_entry, &finode, offset);
+  parse_lat_map_entry(&saturated_sample, &saturated_entry, &finode, offset);
 
   assert(saturated_entry.saturated == 1);
   assert(saturated_entry.total_latency == 0);  // Should not update when saturated
   assert(saturated_entry.issue_latency == 0);
 
   // Test L3 data source (system cache)
-  spe_record_raw_t l3_record = {0};
-  l3_record.total_lat = 150;
-  l3_record.issue_lat = 40;
-  l3_record.x_lat = 10;
-  l3_record.data_source = DATA_SOURCE_SYSTEM_CACHE;
+  spe_record_raw_t l3_sample = {0};
+  l3_sample.total_lat = 150;
+  l3_sample.issue_lat = 40;
+  l3_sample.x_lat = 10;
+  l3_sample.data_source = DATA_SOURCE_SYSTEM_CACHE;
 
   lat_map_entry_t l3_entry = {0};
-  parse_lat_map_entry(&l3_record, &l3_entry, &finode, offset);
+  parse_lat_map_entry(&l3_sample, &l3_entry, &finode, offset);
 
   assert(l3_entry.l3.l3_bound_bin == 1);  // execution_latency = 100, <= 200 but > 50
 
   // Test invalid data source
-  spe_record_raw_t invalid_record = {0};
-  invalid_record.data_source = 99;  // Invalid value
+  spe_record_raw_t invalid_sample = {0};
+  invalid_sample.data_source = 99;  // Invalid value
   lat_map_entry_t invalid_entry = {0};
-  parse_lat_map_entry(&invalid_record, &invalid_entry, &finode, offset);
+  parse_lat_map_entry(&invalid_sample, &invalid_entry, &finode, offset);
   assert(invalid_entry.total_latency == 0);
 }
 
@@ -156,31 +156,31 @@ void test_parse_lat_map_entry() {
 void test_lat_integration() {
   init_lat_map();
 
-  // Simulate processing multiple SPE records for the same location
-  spe_record_raw_t record1 = {0};
-  record1.total_lat = 80;
-  record1.issue_lat = 40;
-  record1.x_lat = 10;
-  record1.data_source = DATA_SOURCE_L1;
-  record1.events_packet = AUX_EVENT_RETIRED;
+  // Simulate processing multiple SPE samples for the same location
+  spe_record_raw_t sample1 = {0};
+  sample1.total_lat = 80;
+  sample1.issue_lat = 40;
+  sample1.x_lat = 10;
+  sample1.data_source = DATA_SOURCE_L1;
+  sample1.events_packet = AUX_EVENT_RETIRED;
 
-  spe_record_raw_t record2 = {0};
-  record2.total_lat = 120;
-  record2.issue_lat = 60;
-  record2.x_lat = 20;
-  record2.data_source = DATA_SOURCE_L2;
+  spe_record_raw_t sample2 = {0};
+  sample2.total_lat = 120;
+  sample2.issue_lat = 60;
+  sample2.x_lat = 20;
+  sample2.data_source = DATA_SOURCE_L2;
 
   finode_t finode = {.ino = 300, .maj = 5, .min = 6, .ino_generation = 7};
   uint64_t offset = 3000;
 
-  // Parse and insert first record
+  // Parse and insert first sample
   lat_map_entry_t entry1 = {0};
-  parse_lat_map_entry(&record1, &entry1, &finode, offset);
+  parse_lat_map_entry(&sample1, &entry1, &finode, offset);
   insert_lat_map_entry(&entry1);
 
-  // Parse and insert second record (same location)
+  // Parse and insert second sample (same location)
   lat_map_entry_t entry2 = {0};
-  parse_lat_map_entry(&record2, &entry2, &finode, offset);
+  parse_lat_map_entry(&sample2, &entry2, &finode, offset);
   insert_lat_map_entry(&entry2);
 
   // Verify aggregated results
@@ -191,8 +191,8 @@ void test_lat_integration() {
   assert(result->issue_latency == 100);       // 40 + 60
   assert(result->translation_latency == 30);  // 10 + 20
   assert(result->count == 2);                 // 1 + 1
-  assert(result->l1.l2_bound_bin == 1);       // First record: execution_latency = 30
-  assert(result->l2.l2_bound_bin == 1);       // Second record: execution_latency = 40
+  assert(result->l1.l2_bound_bin == 1);       // First sample: execution_latency = 30
+  assert(result->l2.l2_bound_bin == 1);       // Second sample: execution_latency = 40
 }
 
 void test_lat_map() {

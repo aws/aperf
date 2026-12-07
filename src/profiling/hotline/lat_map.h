@@ -38,8 +38,8 @@ typedef struct lat_map_entry {
 
 void init_lat_map();
 void insert_lat_map_entry(lat_map_entry_t *entry);
-void parse_lat_map_entry(spe_record_raw_t *record, lat_map_entry_t *entry, finode_t *finode,
+void parse_lat_map_entry(spe_record_raw_t *sample, lat_map_entry_t *entry, finode_t *finode,
                          uint64_t offset);
-void parse_and_insert_lat_entry(spe_record_raw_t *record, finode_t *finode, uint64_t offset);
+void parse_and_insert_lat_entry(spe_record_raw_t *sample, finode_t *finode, uint64_t offset);
 
 extern struct btree *lat_map;

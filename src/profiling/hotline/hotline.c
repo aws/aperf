@@ -11,13 +11,14 @@
 #include "bmiss_map.h"
 #include "config.h"
 #include "finode_map.h"
-#include "fname_map.h"
 #include "lat_map.h"
 #include "log.h"
+#include "mmap_resolver.h"
 #include "perf_interface.h"
 #include "sys.h"
 
 cpu_session_t *sessions = NULL;
+hotline_mmaps_t *mmaps = NULL;
 bool terminate_flag = 0;
 
 /// @brief syscall wrapper for invoking the perf event open syscall
@@ -81,7 +82,7 @@ void init_perf_software_event(cpu_session_t *session) {
   attr.exclude_kernel = 1;
   attr.exclude_hv = 1;
   attr.mmap = 1;
-  // attr.comm = 1;
+  attr.comm = 1;
   // attr.task = 1;
   attr.sample_id_all = 1;
   attr.exclude_guest = 1;
@@ -166,11 +167,13 @@ void configure_session_conv(cpu_session_t *session) {
 
 /// @brief Initializes all the perf events for each CPU
 void init_sessions() {
-  sessions = malloc(sizeof(cpu_session_t) * cpu_system_config.num_cpus);
-  memset(sessions, 0, sizeof(cpu_session_t) * cpu_system_config.num_cpus);
+  sessions = calloc(cpu_system_config.num_cpus, sizeof(cpu_session_t));
   ASSERT(sessions != NULL, "Failed to malloc sessions.");
   for (uint64_t i = 0; i < cpu_system_config.num_cpus; i++) {
     sessions[i].cpu = i;
+    // room for the largest possible kernel record (its size is a u16 in `perf_event_header`)
+    sessions[i].wrapped_kernel_record = malloc(UINT16_MAX + 1);
+    ASSERT(sessions[i].wrapped_kernel_record != NULL, "Failed to allocate wrapped_kernel_record.");
     init_perf_events(&sessions[i]);
     configure_session_conv(&sessions[i]);
   }
@@ -184,19 +187,20 @@ void enable_perf_profiling() {
 }
 
 /// @brief Conversion function from SPE time scale to Perf time scale, so we can
-/// directly compare the two records.
+/// directly compare SPE samples and kernel records.
 /// referenced from linux perf: linux/tools/perf/util/tsc.c and
 /// https://man7.org/linux/man-pages/man2/perf_event_open.2.html
 /// @param cyc cycles in SPE time scale
 /// @param session CPU session, which has meta_page and conversion info
 /// @return perf time
-// uint64_t tsc_to_perf_time(uint64_t cyc, struct perf_tsc_conversion *tc) {
 uint64_t tsc_to_perf_time(uint64_t cyc, cpu_session_t *session) {
   uint64_t quot, rem;
 
   volatile struct perf_event_mmap_page *meta = session->meta_page;
 
-  if (meta->cap_user_time_short)
+  // skip the mask when `cyc < time_cycles`: the unsigned difference would wrap to a huge value,
+  // and the plain conversion below is exact for those SPE samples
+  if (meta->cap_user_time_short && cyc >= meta->time_cycles)
     cyc = meta->time_cycles + ((cyc - meta->time_cycles) & meta->time_mask);
 
   quot = cyc >> meta->time_shift;
@@ -204,10 +208,10 @@ uint64_t tsc_to_perf_time(uint64_t cyc, cpu_session_t *session) {
   return meta->time_zero + quot * meta->time_mult + ((rem * meta->time_mult) >> meta->time_shift);
 }
 
-/// @brief Given a perf record, gets the timestamp from it. Special care is
+/// @brief Given a kernel record, gets the timestamp from it. Special care is
 ///       required for MMAP2 records. Returns `0` on no event found, and the
 ///       timestamp of the record.
-uint64_t get_perf_event_timestamp(struct perf_event_header *header) {
+uint64_t get_kernel_record_timestamp(struct perf_event_header *header) {
   switch (header->type) {
     case PERF_RECORD_AUX: {
       return ((aux_record_t *)header)->sid.time;
@@ -225,6 +229,13 @@ uint64_t get_perf_event_timestamp(struct perf_event_header *header) {
       return sid->time;
     }
 
+    // Like PERF_RECORD_MMAP2, the sample sid struct is after the variable-length `char comm[];`.
+    case PERF_RECORD_COMM: {
+      comm_record_t *comm = (comm_record_t *)header;
+      sample_id_t *sid = (sample_id_t *)((char *)comm + header->size - sizeof(sample_id_t));
+      return sid->time;
+    }
+
     case PERF_RECORD_SWITCH_CPU_WIDE: {
       return ((switch_cpu_wide_record_t *)header)->sid.time;
     }
@@ -233,32 +244,88 @@ uint64_t get_perf_event_timestamp(struct perf_event_header *header) {
       return ((process_exit_record_t *)header)->sid.time;
     }
 
+    case PERF_RECORD_FORK: {
+      return ((fork_record_t *)header)->sid.time;
+    }
+
     default: {
       return 0;
     }
   }
 }
 
-/// @brief Processes a record for the perf record buffer
+static inline bool is_mmap_table_record(struct perf_event_header *header) {
+  switch (header->type) {
+    case PERF_RECORD_MMAP2:
+    case PERF_RECORD_FORK:
+    case PERF_RECORD_EXIT:
+      return true;
+    case PERF_RECORD_COMM:
+      return header->misc & PERF_RECORD_MISC_COMM_EXEC;  // an exec, not a rename
+    default:
+      return false;
+  }
+}
+
+/// @brief Returns the kernel record at `tail`, or NULL if it isn't complete by
+/// `kernel_record_head` or is newer than `max_ts`.
+static struct perf_event_header *next_kernel_record(cpu_session_t *session, uint64_t tail,
+                                                    uint64_t max_ts) {
+  if (tail + sizeof(struct perf_event_header) >= session->kernel_record_head) return NULL;
+
+  // `data_size` is a power of two (perf requires it)
+  uint64_t data_size = session->meta_page->data_size, offset = tail & (data_size - 1);
+  struct perf_event_header *header =
+      (struct perf_event_header *)((char *)session->perf_software_buffer + offset);
+
+  if (tail + header->size > session->kernel_record_head) return NULL;
+  if (offset + header->size > data_size) {
+    // the record crosses the buffer's end, so join its two parts in `wrapped_kernel_record`. Its
+    // header always fits before the end, since records are 8-byte multiples.
+    uint64_t first = data_size - offset;
+    memcpy(session->wrapped_kernel_record, header, first);
+    memcpy(session->wrapped_kernel_record + first, session->perf_software_buffer,
+           header->size - first);
+    header = (struct perf_event_header *)session->wrapped_kernel_record;
+  }
+  if (get_kernel_record_timestamp(header) > max_ts) return NULL;
+  return header;
+}
+
+/// @brief Processes a kernel record from the record buffer
 /// @param session Active CPU session
-/// @param header Perf header for the record to process
-static inline void process_software_buffer_record(struct perf_event_header *header,
-                                                  cpu_session_t *session) {
+/// @param header Perf header for the kernel record to process
+static inline void process_kernel_record(struct perf_event_header *header,
+                                         cpu_session_t *session) {
   switch (header->type) {
     case PERF_RECORD_MMAP2: {
       struct mmap2_record *mmap2_rec = (struct mmap2_record *)header;
 
-      // logic to update fname_map
-      insert_finode_entry(mmap2_rec);  // add mapping to inodes for decoding later
-      insert_fname_entry(mmap2_rec);
+      finode_t finode = {.maj = mmap2_rec->maj,
+                         .min = mmap2_rec->min,
+                         .ino = mmap2_rec->ino,
+                         .ino_generation = 0};  // 0 to match finodes seeded from /proc/<pid>/maps
+      insert_finode_entry(finode, mmap2_rec->filename);
+      hotline_mmaps_on_mmap(mmaps, mmap2_rec->pid, mmap2_rec->addr, mmap2_rec->len,
+                            mmap2_rec->pgoff, finode);
+      break;
+    }
+
+    case PERF_RECORD_FORK: {
+      fork_record_t *fork = (fork_record_t *)header;
+      hotline_mmaps_on_fork(mmaps, fork->pid, fork->ppid);
+      break;
+    }
+
+    case PERF_RECORD_COMM: {
+      comm_record_t *comm = (comm_record_t *)header;
+      if (comm->header.misc & PERF_RECORD_MISC_COMM_EXEC) hotline_mmaps_on_exec(mmaps, comm->pid);
       break;
     }
 
     case PERF_RECORD_EXIT: {
-      struct process_exit_record *exit = (struct process_exit_record *)header;
-
-      // logic to remove pid from fname_map
-      remove_fname_entry(exit->pid);
+      process_exit_record_t *exit = (process_exit_record_t *)header;
+      hotline_mmaps_on_exit(mmaps, exit->pid, exit->tid);
       break;
     }
 
@@ -279,8 +346,6 @@ static inline void process_software_buffer_record(struct perf_event_header *head
     case PERF_RECORD_THROTTLE:
     case PERF_RECORD_UNTHROTTLE:
     case PERF_RECORD_READ:
-    case PERF_RECORD_COMM:
-    case PERF_RECORD_FORK:
     case PERF_RECORD_SWITCH: {
       break;
     }
@@ -295,83 +360,59 @@ static inline void process_software_buffer_record(struct perf_event_header *head
   }
 }
 
-/// @brief Process a record for the AUX buffer
+/// @brief Process an SPE sample from the aux buffer
 /// @param session Active CPU session
-/// @param record Record to process
-void process_aux_buffer_record(cpu_session_t *session, spe_record_raw_t *record) {
+/// @param sample SPE sample to process
+void process_spe_sample(cpu_session_t *session, spe_record_raw_t *sample) {
   uint64_t pc;
-  memcpy(&pc, &record->pc, 7);
+  memcpy(&pc, &sample->pc, 7);
   pc = pc & 0x00FFFFFFFFFFFFFF;  // zero out the top byte because
                                  // SPE PC is 7 bytes
 
   uint64_t offset;
   finode_t finode;
-  bool res = va_to_file_offset(pc, session->active_pid, &finode, &offset);
+  bool res = hotline_mmaps_resolve(mmaps, session->active_pid, pc, &finode, &offset);
 
   if (res == false) {
     return;  // unable to map pc back to file/file offset
   }
 
-  switch (record->type) {
+  switch (sample->type) {
     case AUX_PACKET_TYPE_LAT:
-      parse_and_insert_lat_entry(record, &finode, offset);
+      parse_and_insert_lat_entry(sample, &finode, offset);
       break;
 
     case AUX_PACKET_TYPE_BRANCH:
-      parse_and_insert_bmiss_entry(record, &finode, offset);
+      parse_and_insert_bmiss_entry(sample, &finode, offset);
       break;
   }
 }
 
-/// @brief Process all the entries in the record buffer up to the `target_ts`
+/// @brief Walks the record buffer up to `target_ts`, advancing its tail past every kernel record:
+/// skips MMAP-table records (applied separately in global time order) and applies the rest through
+/// `process_kernel_record` (e.g., SWITCH records).
 /// @param session Active CPU session
 /// @param target_ts Timestamp to go up until
-void process_software_buffer_up_to_ts(cpu_session_t *session, uint64_t target_ts) {
-  char *data_page = session->perf_software_buffer;
-  uint64_t data_head = session->meta_page->data_head;
-  uint64_t data_tail = session->last_record_tail;  // use session's last position
-  // "On SMP-capable platforms, after reading the data_head value, user space
-  // should issue an rmb()."
-  // https://man7.org/linux/man-pages/man2/perf_event_open.2.html
-#ifdef __aarch64__
-  asm volatile("dmb ishld" ::: "memory");  // memory barrier for reading
-#endif
-  uint64_t data_size = session->meta_page->data_size;
+void process_non_mmap_table_records_up_to_ts(cpu_session_t *session, uint64_t target_ts) {
+  uint64_t data_tail = session->kernel_record_tail;  // use session's last position
 
-  // use the last recorded timestamp to continue from
-  uint64_t last_ts = session->last_record_ts;
-
-  while (data_tail + sizeof(struct perf_event_header) < data_head) {
-    struct perf_event_header *header =
-        (struct perf_event_header *)(data_page + (data_tail % data_size));
-
-    if (data_tail + header->size > data_head) {
-      break;
-    }
-
-    uint64_t record_ts = get_perf_event_timestamp(header);
-
-    if (record_ts > target_ts) {
-      break;  // don't process this record. Note, `record_ts = 0` records (i.e.
-              // those that don't have a timestamp), are skippped.
-    }
-
-    last_ts = record_ts;  // update the last processed timestamp
-
-    process_software_buffer_record(header, session);
+  struct perf_event_header *header;
+  while ((header = next_kernel_record(session, data_tail, target_ts)) != NULL) {
+    if (!is_mmap_table_record(header)) process_kernel_record(header, session);
 
     data_tail += header->size;
   }
 
-  session->last_record_ts = last_ts;
-  session->last_record_tail = data_tail;
+  session->kernel_record_tail = data_tail;
 
   session->meta_page->data_tail = data_tail;
 }
 
-/// @brief Processes all the aux buffer entries for a CPU session
+/// @brief Process a CPU session's SPE samples up to `target_ts`
 /// @param session Active CPU session
-void process_aux_buffer(cpu_session_t *session) {
+/// @param target_ts Timestamp to go up until
+/// @return Timestamp of the CPU's next pending SPE sample, or UINT64_MAX if it has none
+uint64_t process_spe_samples_up_to_ts(cpu_session_t *session, uint64_t target_ts) {
   void *aux = session->perf_aux_buffer;
   uint64_t aux_size = session->meta_page->aux_size;
   uint64_t aux_head = session->meta_page->aux_head;
@@ -382,32 +423,135 @@ void process_aux_buffer(cpu_session_t *session) {
 #ifdef __aarch64__
   asm volatile("dmb ishld" ::: "memory");  // memory barrier for reading
 #endif
-  uint64_t aux_tail = session->last_aux_tail;
+  uint64_t aux_tail = session->spe_sample_tail;
 
   uint64_t last_processed_ts = 0;
 
-  // we use 2 * sizeof(spe_record_raw_t) to avoid a possible edge case where SPE
-  // writes a sample before a SWITCH record is emitted
-  while (aux_tail + 2 * sizeof(spe_record_raw_t) <= aux_head) {
-    spe_record_raw_t *record = (spe_record_raw_t *)(aux + (aux_tail % aux_size));
+  while (aux_tail + sizeof(spe_record_raw_t) <= aux_head) {
+    // `aux_size` is a power of two (perf requires it)
+    spe_record_raw_t *sample = (spe_record_raw_t *)(aux + (aux_tail & (aux_size - 1)));
 
-    uint64_t timestamp = record->timestamp;
+    uint64_t timestamp = sample->timestamp;
 
     uint64_t perf_ts = tsc_to_perf_time(timestamp, session);
+    if (perf_ts > target_ts) return perf_ts;
 
     if (perf_ts >= last_processed_ts) {
-      process_software_buffer_up_to_ts(session, perf_ts);
-      // at this point, we should have the current active PID, and all the
-      // mappings should be updated
+      process_non_mmap_table_records_up_to_ts(session, perf_ts);
+      // the CPU's active PID is now current for this sample
 
-      process_aux_buffer_record(session, record);
+      process_spe_sample(session, sample);
       last_processed_ts = perf_ts;
     }
 
     aux_tail += sizeof(spe_record_raw_t);
-    session->last_aux_tail = aux_tail;
+    session->spe_sample_tail = aux_tail;
     session->meta_page->aux_tail = aux_tail;
   }
+  return UINT64_MAX;
+}
+
+/// @brief For every CPU, processes its SPE samples with timestamp <= `target_ts` and walks its
+/// record buffer up to `target_ts`. If `only_cpus_with_samples` is true, skips each CPU whose next
+/// SPE sample is after `target_ts`.
+/// @return Timestamp of the earliest pending SPE sample on any CPU, or UINT64_MAX if none
+static uint64_t process_cpus_up_to_ts(uint64_t target_ts, bool only_cpus_with_samples) {
+  uint64_t earliest_pending_sample_ts = UINT64_MAX;
+  for (uint64_t c = 0; c < cpu_system_config.num_cpus; c++) {
+    cpu_session_t *session = &sessions[c];
+    if (!only_cpus_with_samples || session->next_sample_ts <= target_ts) {
+      session->next_sample_ts = process_spe_samples_up_to_ts(session, target_ts);
+      // walk the kernel records stamped after the last SPE sample
+      process_non_mmap_table_records_up_to_ts(session, target_ts);
+    }
+    if (session->next_sample_ts < earliest_pending_sample_ts)
+      earliest_pending_sample_ts = session->next_sample_ts;
+  }
+  return earliest_pending_sample_ts;
+}
+
+typedef struct mmap_table_record {
+  uint64_t ts;
+  uint32_t cpu;
+  uint64_t pos;  // position in the CPU's record buffer
+  struct perf_event_header *header;
+} mmap_table_record_t;
+
+static int compare_mmap_table_records(const void *a, const void *b) {
+  const mmap_table_record_t *x = a, *y = b;
+  if (x->ts != y->ts) return x->ts < y->ts ? -1 : 1;
+  if (x->cpu != y->cpu) return x->cpu < y->cpu ? -1 : 1;
+  return (x->pos > y->pos) - (x->pos < y->pos);  // keeps buffer order when ts and cpu match
+}
+
+/// @brief Snapshots every CPU's `kernel_record_head`, collects every CPU's MMAP-table records
+/// (MMAP2, FORK, exec COMM, EXIT) with timestamp <= `target_ts` into an array, and sorts the array
+/// by (timestamp, CPU, position). Returns the array in `*out` and the number of records.
+static size_t collect_mmap_table_records(uint64_t target_ts, mmap_table_record_t **out) {
+  static mmap_table_record_t *mmap_table_records = NULL;
+  static size_t capacity = 0;
+  size_t count = 0;
+
+  for (uint32_t c = 0; c < cpu_system_config.num_cpus; c++) {
+    cpu_session_t *session = &sessions[c];
+    session->kernel_record_head = session->meta_page->data_head;
+    // "On SMP-capable platforms, after reading the data_head value, user space
+    // should issue an rmb()."
+    // https://man7.org/linux/man-pages/man2/perf_event_open.2.html
+#ifdef __aarch64__
+    asm volatile("dmb ishld" ::: "memory");  // memory barrier for reading
+#endif
+
+    struct perf_event_header *header;
+    for (uint64_t tail = session->kernel_record_tail;
+         (header = next_kernel_record(session, tail, target_ts)) != NULL; tail += header->size) {
+      if (!is_mmap_table_record(header)) continue;
+
+      if (count == capacity) {
+        capacity = capacity ? 2 * capacity : 64;
+        mmap_table_records = realloc(mmap_table_records, capacity * sizeof(*mmap_table_records));
+        ASSERT(mmap_table_records != NULL, "Failed to grow the MMAP-table record list.");
+      }
+      mmap_table_records[count++] =
+          (mmap_table_record_t){get_kernel_record_timestamp(header), c, tail, header};
+    }
+  }
+
+  qsort(mmap_table_records, count, sizeof(*mmap_table_records), compare_mmap_table_records);
+  *out = mmap_table_records;
+  return count;
+}
+
+/// @brief Processes every CPU's SPE samples and kernel records with timestamp <= `target_ts`,
+/// applying each MMAP-table record in global time order relative to every CPU's SPE samples.
+void process_up_to_ts(uint64_t target_ts) {
+  mmap_table_record_t *mmap_table_records;
+  size_t count = collect_mmap_table_records(target_ts, &mmap_table_records);
+
+  // new wakeup: each CPU's next SPE sample is unknown, so reset its timestamp to 0
+  for (uint64_t c = 0; c < cpu_system_config.num_cpus; c++) sessions[c].next_sample_ts = 0;
+
+  uint64_t earliest_pending_sample_ts = 0;
+  for (size_t i = 0; i < count; i++) {
+    // If there are no pending SPE samples stamped before the current MMAP-table record, then
+    // there is no need to go through every CPU before applying it. If there are, only the CPUs
+    // with those SPE samples need to be gone through. A skipped CPU's SWITCH records are walked
+    // later, before its next SPE sample is processed.
+    //
+    // Process up to X - 1 (inclusive, X = `mmap_table_records[i].ts`), not X. With X:
+    // - an SPE sample stamped exactly X would be processed before this MMAP-table record is
+    //   applied;
+    // - the record buffer walk would reach this kernel record, skip it like any MMAP-table
+    //   record and move `data_tail` past it, letting the kernel reuse its bytes before it is
+    //   applied below.
+    if (earliest_pending_sample_ts < mmap_table_records[i].ts)
+      earliest_pending_sample_ts = process_cpus_up_to_ts(mmap_table_records[i].ts - 1, true);
+    process_kernel_record(mmap_table_records[i].header, &sessions[mmap_table_records[i].cpu]);
+  }
+
+  // process the SPE samples and kernel records left up to `target_ts`; `false` walks every CPU, so
+  // every record buffer's tail reaches `target_ts`
+  process_cpus_up_to_ts(target_ts, false);
 }
 
 void serialize_bmiss_map() {
@@ -522,6 +666,24 @@ uint64_t clock_gettime_monotonic() {
   return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 }
 
+/// @brief Returns the current perf time: reads the system counter and converts it to perf
+/// nanoseconds. Kernel records and SPE samples (after `tsc_to_perf_time`) use the same clock.
+static uint64_t read_perf_time() {
+  uint64_t cyc;
+  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(cyc)::"memory");
+  return tsc_to_perf_time(cyc, &sessions[0]);
+}
+
+/// @brief Flushes every CPU's aux buffer by disabling and re-enabling SPE. Ensures every SPE sample
+/// taken before this call is readable. Software events keep running (no kernel records are missed).
+static void flush_spe() {
+  for (uint64_t c = 0; c < cpu_system_config.num_cpus; c++) {
+    ASSERT(ioctl(sessions[c].hardware_fd, PERF_EVENT_IOC_DISABLE, 0) != -1 &&
+               ioctl(sessions[c].hardware_fd, PERF_EVENT_IOC_ENABLE, 0) != -1,
+           "Failed to flush SPE.");
+  }
+}
+
 /// @brief Exposed wrapper function that APerf will call
 /// @param argc Standard C like argc
 /// @param argv Standard C like argv
@@ -531,7 +693,8 @@ void hotline(int argc, char *argv[]) {
 
   init_sessions();
   init_finode_map();
-  init_fname_map();
+  mmaps = hotline_mmaps_new();
+  insert_initial_mappings(mmaps);
   init_lat_map();
   init_bmiss_map();
 
@@ -550,9 +713,10 @@ void hotline(int argc, char *argv[]) {
 
   while (clock_gettime_monotonic() < end_time && !terminate_flag) {
     sleep(profile_configuration.wakeup_period);
-    for (uint64_t c = 0; c < cpu_system_config.num_cpus; c++) {
-      process_aux_buffer(&sessions[c]);
-    }
+    // Read `now` before the flush: after it, every SPE sample stamped <= `now` is readable.
+    uint64_t now = read_perf_time();
+    flush_spe();
+    process_up_to_ts(now);
   }
 
   serialize_maps();

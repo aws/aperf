@@ -86,16 +86,14 @@ inline void insert_bmiss_map(bmiss_map_entry_t *entry_to_insert) {
   ASSERT(!btree_oom(bmiss_map), "B-Miss Map OOM.");
 }
 
-/// @brief Parses the raw SPE record into the format the BMISS_MAP uses
-/// @param record Raw SPE record
+/// @brief Parses the raw SPE sample into the format the BMISS_MAP uses
+/// @param sample Raw SPE sample
 /// @param entry B-Tree entry to populate
-/// @param filename filename to assign into the entry, decoded from
-/// `pc_to_file_offset`
-/// @param offset offset to assign into the entry, decoded from
-/// `pc_to_file_offset`
-inline void parse_bmiss_map_entry(spe_record_raw_t *record, bmiss_map_entry_t *entry,
+/// @param finode finode to assign into the entry
+/// @param offset offset to assign into the entry
+inline void parse_bmiss_map_entry(spe_record_raw_t *sample, bmiss_map_entry_t *entry,
                                   finode_t *finode, uint64_t offset) {
-  ASSERT(entry && record && finode, "Invalid arguments to parse.");
+  ASSERT(entry && sample && finode, "Invalid arguments to parse.");
 
   memset(entry, 0, sizeof(bmiss_map_entry_t));
 
@@ -106,19 +104,19 @@ inline void parse_bmiss_map_entry(spe_record_raw_t *record, bmiss_map_entry_t *e
   entry->finode.ino_generation = finode->ino_generation;
   entry->offset = offset;
 
-  entry->mispredicted = (record->events_packet & AUX_EVENT_BRANCH_MISS) ? 1 : 0;
-  entry->branch_type = record->type;
+  entry->mispredicted = (sample->events_packet & AUX_EVENT_BRANCH_MISS) ? 1 : 0;
+  entry->branch_type = sample->type;
 }
 
 /// @brief Combines parse and insert with inline because these are called very
 /// frequently.
-/// @param record Record to parse and insert
+/// @param sample SPE sample to parse and insert
 /// @param finode Finode of file associated with a virtual address
 /// @param offset Offset into the file
-void parse_and_insert_bmiss_entry(spe_record_raw_t *record, finode_t *finode, uint64_t offset) {
+void parse_and_insert_bmiss_entry(spe_record_raw_t *sample, finode_t *finode, uint64_t offset) {
   bmiss_map_entry_t bmiss_entry = {0};
   // parse_bmiss_map_entry and insert_bmiss_map are inlined for potential
   // compiler optimizations
-  parse_bmiss_map_entry(record, &bmiss_entry, finode, offset);
+  parse_bmiss_map_entry(sample, &bmiss_entry, finode, offset);
   insert_bmiss_map(&bmiss_entry);
 }

@@ -103,15 +103,15 @@ inline void insert_lat_map_entry(lat_map_entry_t *entry_to_insert) {
   ASSERT(!btree_oom(lat_map), "Lat Map OOM.");
 }
 
-/// @brief Parses a raw SPE entry into a struct that lat_map can use
-/// @param record Raw record to parse
+/// @brief Parses a raw SPE sample into a struct that `lat_map` can use
+/// @param sample Raw SPE sample to parse
 /// @param entry lat_map struct to parse into
-/// @param filename Filename to associate, decoded from `pc_to_file_offset`
-/// @param offset File offset to associate, decoded from `pc_to_file_offset`
-inline void parse_lat_map_entry(spe_record_raw_t *record, lat_map_entry_t *entry, finode_t *finode,
+/// @param finode Finode to associate
+/// @param offset File offset to associate
+inline void parse_lat_map_entry(spe_record_raw_t *sample, lat_map_entry_t *entry, finode_t *finode,
                                 uint64_t offset) {
-  if (!record || !entry || !finode) return;
-  entry->saturated = (record->issue_lat == AUX_PACKET_SATURATED) ? 1 : 0;
+  if (!sample || !entry || !finode) return;
+  entry->saturated = (sample->issue_lat == AUX_PACKET_SATURATED) ? 1 : 0;
   entry->count = 1;
   entry->finode.ino = finode->ino;
   entry->finode.maj = finode->maj;
@@ -122,13 +122,13 @@ inline void parse_lat_map_entry(spe_record_raw_t *record, lat_map_entry_t *entry
   // don't update statistics if saturated
   if (entry->saturated) return;
 
-  entry->total_latency = record->total_lat * cpu_system_config.cyc_to_ps_conv_factor;
-  entry->issue_latency = record->issue_lat * cpu_system_config.cyc_to_ps_conv_factor;
-  entry->translation_latency = record->x_lat * cpu_system_config.cyc_to_ps_conv_factor;
+  entry->total_latency = sample->total_lat * cpu_system_config.cyc_to_ps_conv_factor;
+  entry->issue_latency = sample->issue_lat * cpu_system_config.cyc_to_ps_conv_factor;
+  entry->translation_latency = sample->x_lat * cpu_system_config.cyc_to_ps_conv_factor;
 
   // determine which bin we need to update based on data source
   completion_histogram_t *bin;
-  switch (record->data_source) {
+  switch (sample->data_source) {
     case DATA_SOURCE_L1:
       bin = &entry->l1;
       break;
@@ -159,13 +159,13 @@ inline void parse_lat_map_entry(spe_record_raw_t *record, lat_map_entry_t *entry
 
 /// @brief Combines parse and insert with inline because these are called very
 /// frequently.
-/// @param record Record to parse and insert
+/// @param sample SPE sample to parse and insert
 /// @param finode Finode of file associated with a virtual address
 /// @param offset Offset into the file
-void parse_and_insert_lat_entry(spe_record_raw_t *record, finode_t *finode, uint64_t offset) {
+void parse_and_insert_lat_entry(spe_record_raw_t *sample, finode_t *finode, uint64_t offset) {
   lat_map_entry_t lat_entry = {0};
   // parse_lat_map_entry and insert_lat_map are inlined for potential
   // compiler optimizations
-  parse_lat_map_entry(record, &lat_entry, finode, offset);
+  parse_lat_map_entry(sample, &lat_entry, finode, offset);
   insert_lat_map_entry(&lat_entry);
 }

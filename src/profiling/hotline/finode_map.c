@@ -1,6 +1,7 @@
 #include "finode_map.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
 
@@ -38,14 +39,17 @@ void init_finode_map() {
   btree_clear(finode_map);
 }
 
-void insert_finode_entry(mmap2_record_t *record) {
-  finode_map_entry_t entry;
-  entry.finode.ino = record->ino;
-  entry.finode.maj = record->maj;
-  entry.finode.min = record->min;
-  entry.finode.ino_generation = record->ino_generation;
+/// @brief Maps `finode` to `filename`, unless it's already mapped to that same filename.
+void insert_finode_entry(finode_t finode, const char *filename) {
+  finode_map_entry_t entry = {.finode = finode, .filename = NULL};
+  const finode_map_entry_t *stored = btree_get(finode_map, &entry);
+  // Already mapped to this filename: nothing to do.
+  if (stored != NULL && strcmp(stored->filename, filename) == 0) return;
 
-  entry.filename = strdup(record->filename);
-  btree_set(finode_map, &entry);
+  entry.filename = strdup(filename);
+  ASSERT(entry.filename != NULL, "Finode-Map OOM.");
+  const finode_map_entry_t *replaced = btree_set(finode_map, &entry);
   ASSERT(!btree_oom(finode_map), "Finode-Map OOM.");
+  // The finode was mapped to a different filename. After replacing, free the old copy.
+  if (replaced != NULL) free(replaced->filename);
 }

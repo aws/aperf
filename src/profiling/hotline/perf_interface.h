@@ -89,6 +89,19 @@ typedef struct __attribute__((packed)) process_exit_record {
   struct sample_id sid;
 } process_exit_record_t;
 
+/// @brief fork record spec from
+/// https://man7.org/linux/man-pages/man2/perf_event_open.2.html, same layout as
+/// `process_exit_record_t`.
+typedef process_exit_record_t fork_record_t;
+
+/// @brief comm record spec from
+/// https://man7.org/linux/man-pages/man2/perf_event_open.2.html
+typedef struct __attribute__((packed)) comm_record {
+  struct perf_event_header header;
+  uint32_t pid, tid;
+  char comm[];
+} comm_record_t;
+
 /// @brief raw ARM SPE packet that the PMU emmits
 /// The contents of this struct are config dependent, which
 /// can be updated under hotline.c:init_perf_hardware_event

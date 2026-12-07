@@ -4,6 +4,8 @@
 //! - Core profile data structures ([`Profile`], [`CCTree`], [`ThreadState`], etc.)
 //! - [`jfr`] — JFR (Java Flight Recorder) binary format parser for async-profiler output.
 
+#[cfg(feature = "hotline")]
+mod hotline;
 pub mod jfr;
 pub mod perf;
 pub mod symbols;

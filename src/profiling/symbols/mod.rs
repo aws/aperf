@@ -7,7 +7,7 @@ mod elf_build_ids;
 mod elf_symbols;
 mod jit_symbols;
 mod kernel_symbols;
-mod mmap_resolver;
+pub(super) mod mmap_resolver;
 pub mod symbol_resolver;
 mod vdso_symbols;
 
