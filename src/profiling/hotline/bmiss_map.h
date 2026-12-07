@@ -21,7 +21,7 @@ typedef struct bmiss_map_entry {
 
 void init_bmiss_map();
 void insert_bmiss_map(bmiss_map_entry_t *entry_to_insert);
-void parse_bmiss_map_entry(spe_record_raw_t *record, bmiss_map_entry_t *entry, finode_t *finode,
+void parse_bmiss_map_entry(spe_record_raw_t *sample, bmiss_map_entry_t *entry, finode_t *finode,
                            uint64_t offset);
-void parse_and_insert_bmiss_entry(spe_record_raw_t *record, finode_t *finode, uint64_t offset);
+void parse_and_insert_bmiss_entry(spe_record_raw_t *sample, finode_t *finode, uint64_t offset);
 extern struct btree *bmiss_map;

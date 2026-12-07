@@ -1,10 +1,10 @@
 #include "sys.h"
 
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <sys/sysmacros.h>
+#include <stdlib.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -137,33 +137,50 @@ void init_sys_info() {
   cpu_system_config.cyc_to_ps_conv_factor = SECOND_TO_PS / cpu_system_config.frequency;
 }
 
-/// @brief Returns the inode information associated with a file. Used for
-/// initial mappings for /proc/maps
-/// @param filename Filename to get information of
-/// @param finode finode_t struct to populate
-void get_file_info(const char *filename, finode_t *finode) {
-  // Handle special cases
-  if (strncmp(filename, "anon_inode:", 11) == 0 || filename[0] == '[') {
-    finode->ino = 0;
-    finode->maj = 0;
-    finode->min = 0;
-    finode->ino_generation = 0;
-    return;
-  }
+/// @brief Parses a /proc/<pid>/maps line into the mapping's range, file offset, finode, and path.
+/// The finode uses the mapped file's device and inode number, read from the line rather than by
+/// looking up `path`.
+/// @return Whether the line has a path or name (unnamed anonymous mappings have neither)
+bool parse_maps_line(const char *line, uint64_t *start, uint64_t *end, uint64_t *offset,
+                     finode_t *finode, char path[4096]) {
+  int res = sscanf(line, "%lx-%lx %*s %lx %x:%x %lu %4095s", start, end, offset, &finode->maj,
+                   &finode->min, &finode->ino, path);
+  ASSERT(res >= 6, "Incorrectly read from /proc/.");
+  finode->ino_generation = 0;  // /proc/<pid>/maps lines have no inode generation
+  return res == 7;
+}
 
-  struct stat sb;
-  if (lstat(filename, &sb) == -1) {
-    finode->ino = 0;
-    finode->maj = 0;
-    finode->min = 0;
-    finode->ino_generation = 0;
-    return;
-  }
+/// @brief Perf does not emit MMAP2 records for already running processes.
+/// We will read through /proc/.../maps and get the virtual address mappings.
+void insert_initial_mappings(hotline_mmaps_t *mmaps) {
+  DIR *proc_dir;
+  struct dirent *pid_entry;
 
-  // General case
-  finode->ino = sb.st_ino;
-  dev_t dev = sb.st_dev;  // device containing the file
-  finode->maj = major(dev);
-  finode->min = minor(dev);
-  finode->ino_generation = 0;
+  proc_dir = opendir("/proc");
+  ASSERT(proc_dir != NULL, "Unable to open /proc.");
+
+  while ((pid_entry = readdir(proc_dir))) {
+    if (!isdigit(pid_entry->d_name[0])) continue;
+
+    char maps_path[256];
+    int res = snprintf(maps_path, sizeof(maps_path), "/proc/%.230s/maps", pid_entry->d_name);
+    ASSERT(res > 0, "snprintf failed.");
+
+    FILE *maps = fopen(maps_path, "r");
+    if (maps == NULL) continue;
+
+    pid_t pid = (pid_t)atol(pid_entry->d_name);
+    ASSERT(pid != 0, "0 PID detected in /proc");
+    char line[4096];
+
+    while (fgets(line, sizeof(line), maps)) {
+      uint64_t start, end, offset;
+      finode_t finode;
+      char path[4096];
+      if (!parse_maps_line(line, &start, &end, &offset, &finode, path)) continue;
+      insert_finode_entry(finode, path);
+      hotline_mmaps_on_mmap(mmaps, pid, start, end - start, offset, finode);
+    }
+    fclose(maps);
+  }
 }

@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include "finode_map.h"
+#include "mmap_resolver.h"
 
 #define CPU_FREQ_GRV2 2500000000  // 2.5 GHz
 #define CPU_PART_ID_GRV2 0xd0c
@@ -37,7 +38,9 @@ typedef struct cpu_system_configuration {
 } cpu_system_configuration_t;
 
 void init_sys_info();
-void get_file_info(const char *filename, finode_t *finode);
+bool parse_maps_line(const char *line, uint64_t *start, uint64_t *end, uint64_t *offset,
+                     finode_t *finode, char path[4096]);
+void insert_initial_mappings(hotline_mmaps_t *mmaps);
 
 /// @brief Exposed global system configuration for other modules to use
 extern cpu_system_configuration_t cpu_system_config;

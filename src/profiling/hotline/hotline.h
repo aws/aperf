@@ -37,11 +37,23 @@ typedef struct cpu_session {
   void *perf_aux_buffer;
 
   pid_t active_pid;
-  uint64_t last_ctx_tail;
 
-  // used for traversing buffers and updating B-Trees
-  uint64_t last_aux_tail, last_record_tail;
-  uint64_t last_aux_ts, last_record_ts;
+  // how far each buffer has been read: SPE samples in the aux buffer, kernel records in the record
+  // buffer
+  uint64_t spe_sample_tail, kernel_record_tail;
+
+  // record buffer head as of this wakeup's scan; kernel records written after it wait for the next
+  // wakeup
+  uint64_t kernel_record_head;
+
+  // timestamp of the CPU's next pending SPE sample, or UINT64_MAX if none
+  uint64_t next_sample_ts;
+
+  // buffer used to join a kernel record that crosses the record buffer's end. At most one record
+  // crosses the end per wakeup, so the buffer only needs to hold one record.
+  char *wrapped_kernel_record;
 } cpu_session_t;
 
 void hotline(int argc, char *argv[]);
+void process_up_to_ts(uint64_t target_ts);
+uint64_t tsc_to_perf_time(uint64_t cyc, cpu_session_t *session);
