@@ -1,10 +1,12 @@
 use crate::computations::{round_to_decimals, Statistics};
+use crate::data::aperf_stats::AperfStats;
 use crate::data::common::compression::{base64_chunks, zlib_encoder};
 use crate::data::common::data_formats::{
     AperfData, DataFormat, KeyValueData, ProcessedData, Profiler, Series, TimeSeriesData,
     TimeSeriesMetric,
 };
 use crate::data::TimeEnum;
+use crate::get_data_name_from_type;
 use crate::profiling::{FrameType, ThreadState};
 use regex::Regex;
 use std::collections::HashMap;
@@ -14,20 +16,14 @@ use std::io::Write as _;
 /// This struct is created to allow for accessing the processed data within the specified
 /// time range, without modifying the original processed data. Such design allow APerf to
 /// hold only one copy of the processed data, and they can be accessed for any time range
-/// with minimal performance cost. The time_diffs of time-series data are calculated relative to
-/// `per_run_start_time` (the record start time) when available, falling back to
-/// the first sample time for older archives that lack this timestamp.
+/// with minimal performance cost.
 #[derive(Debug)]
 pub struct ProcessedDataAccessor {
     /// The start of the time range for every run data
     per_run_from_time: HashMap<String, i64>,
     /// The end of the time range for every run data
     per_run_to_time: HashMap<String, i64>,
-    /// Wall-clock start of every run's `collect_data_serial`. Used together with
-    /// `per_run_end_time` to generate `run_duration_seconds` and anchor negative time
-    /// range bounds and to convert user-supplied relative seconds into absolute wall
-    /// ms for profile data. A run missing from this map (e.g. archives recorded by
-    /// older aperf) triggers fallback behavior.
+    /// Wall-clock start of every run's `collect_data_serial`.
     per_run_start_time: HashMap<String, TimeEnum>,
     /// Wall-clock end of every run's `collect_data_serial`.
     per_run_end_time: HashMap<String, TimeEnum>,
@@ -66,21 +62,42 @@ impl ProcessedDataAccessor {
         }
     }
 
-    /// Returns the recording duration (seconds, rounded) for a run, derived from
-    /// the wall-clock start and end times. `None` if either is missing.
-    fn run_duration_seconds(&self, run_name: &str) -> Option<u64> {
-        let start = self.per_run_start_time.get(run_name).copied()?;
-        let end = self.per_run_end_time.get(run_name).copied()?;
-        match end - start {
-            TimeEnum::TimeDiff(secs) => {
-                if secs == 0 {
-                    None
-                } else {
-                    Some(secs)
-                }
-            }
-            _ => None,
+    /// Returns the index range of a run's timestamps (and series values) within the seconds
+    /// [from_time, to_time] since the run's start. A negative bound counts back from the run's
+    /// end. Use the first or last timestamp when the run's start or end is not specified.
+    fn time_range_index(
+        &self,
+        data_name: &str,
+        run_name: &str,
+        timestamps: &[i64],
+    ) -> (usize, usize) {
+        // Ignore time range for APerf stats, since it contains data before and after the collection.
+        if data_name == get_data_name_from_type::<AperfStats>() {
+            return (0, timestamps.len());
         }
+
+        let wall_ms = |times: &HashMap<String, TimeEnum>| match times.get(run_name) {
+            Some(TimeEnum::DateTime(time)) => Some(time.timestamp_millis()),
+            _ => None,
+        };
+        let (Some(start_ms), Some(end_ms)) = (
+            wall_ms(&self.per_run_start_time).or(timestamps.first().copied()),
+            wall_ms(&self.per_run_end_time).or(timestamps.last().copied()),
+        ) else {
+            return (0, 0);
+        };
+        let rounded_end_ms = start_ms + (end_ms - start_ms).div_euclid(1000) * 1000;
+        let index = |bound: Option<&i64>, default: usize, offset_ms: i64| {
+            bound.map_or(default, |&bound| {
+                let bound_ms =
+                    resolve_wall_ms(bound, start_ms, rounded_end_ms).saturating_add(offset_ms);
+                timestamps.partition_point(|&timestamp| timestamp < bound_ms)
+            })
+        };
+        // FROM starts at the start of its second, and TO ends at the end of its second
+        let start_idx = index(self.per_run_from_time.get(run_name), 0, 0);
+        let end_idx = index(self.per_run_to_time.get(run_name), timestamps.len(), 1000);
+        (start_idx, end_idx.max(start_idx))
     }
 
     /// Returns the iterator of all series values within a time-series metric. If the metric
@@ -91,19 +108,18 @@ impl ProcessedDataAccessor {
         run_name: &str,
         metric_name: &str,
     ) -> impl Iterator<Item = &'a f64> {
-        let from_time = self.per_run_from_time.get(run_name).copied();
-        let to_time = self.per_run_to_time.get(run_name).copied();
-        let run_duration_seconds = self.run_duration_seconds(run_name);
+        let time_series_data = get_time_series_data(processed_data, run_name);
+        let (start_idx, end_idx) = time_series_data.map_or((0, 0), |time_series_data| {
+            self.time_range_index(
+                &processed_data.data_name,
+                run_name,
+                &time_series_data.timestamps,
+            )
+        });
         let metric_name = metric_name.to_string();
-        get_time_series_data(processed_data, run_name)
+        time_series_data
             .into_iter()
             .flat_map(move |time_series_data| {
-                let (start_idx, end_idx) = compute_time_diff_index(
-                    &time_series_data.time_diff,
-                    from_time,
-                    to_time,
-                    run_duration_seconds,
-                );
                 time_series_data
                     .metrics
                     .get(&metric_name)
@@ -129,8 +145,9 @@ impl ProcessedDataAccessor {
         let time_series_data = get_time_series_data(processed_data, run_name)?;
         Some(self.get_or_compute_time_series_metric_stats(
             time_series_data.metrics.get(metric_name)?,
-            &time_series_data.time_diff,
+            &time_series_data.timestamps,
             None,
+            &processed_data.data_name,
             run_name,
         ))
     }
@@ -147,8 +164,9 @@ impl ProcessedDataAccessor {
         let time_series_data = get_time_series_data(processed_data, run_name)?;
         Some(self.get_or_compute_time_series_metric_stats(
             time_series_data.metrics.get(metric_name)?,
-            &time_series_data.time_diff,
+            &time_series_data.timestamps,
             Some(series_name),
+            &processed_data.data_name,
             run_name,
         ))
     }
@@ -230,21 +248,18 @@ impl ProcessedDataAccessor {
             write!(buf, "{}:", serde_json::to_string(run_name).unwrap()).unwrap();
 
             if let Some(time_series_data) = get_time_series_data(processed_data, run_name) {
-                let from_time = self.per_run_from_time.get(run_name).copied();
-                let to_time = self.per_run_to_time.get(run_name).copied();
-                let run_duration_seconds = self.run_duration_seconds(run_name);
-                let (start_idx, end_idx) = compute_time_diff_index(
-                    &time_series_data.time_diff,
-                    from_time,
-                    to_time,
-                    run_duration_seconds,
+                let (start_idx, end_idx) = self.time_range_index(
+                    &processed_data.data_name,
+                    run_name,
+                    &time_series_data.timestamps,
                 );
 
-                buf.push_str("{\"time_diff\":");
+                buf.push_str("{\"timestamps\":");
                 write!(
                     buf,
                     "{}",
-                    serde_json::to_string(&time_series_data.time_diff[start_idx..end_idx]).unwrap()
+                    serde_json::to_string(&time_series_data.timestamps[start_idx..end_idx])
+                        .unwrap()
                 )
                 .unwrap();
                 buf.push_str(",\"metrics\":{");
@@ -258,8 +273,9 @@ impl ProcessedDataAccessor {
                     write!(buf, "{}:", serde_json::to_string(metric_name).unwrap()).unwrap();
                     let stats = self.get_or_compute_time_series_metric_stats(
                         time_series_metric,
-                        &time_series_data.time_diff,
+                        &time_series_data.timestamps,
                         None,
+                        &processed_data.data_name,
                         run_name,
                     );
                     write_time_series_metric_json_string(
@@ -450,8 +466,9 @@ impl ProcessedDataAccessor {
     fn get_or_compute_time_series_metric_stats(
         &mut self,
         time_series_metric: &TimeSeriesMetric,
-        time_diff: &[u64],
+        timestamps: &[i64],
         series_name: Option<&str>,
+        data_name: &str,
         run_name: &str,
     ) -> Statistics {
         let cache_key = (
@@ -462,10 +479,6 @@ impl ProcessedDataAccessor {
         if let Some(stats) = self.time_series_metric_stat_cache.get(&cache_key) {
             return stats.clone();
         }
-
-        let from_time = self.per_run_from_time.get(run_name).copied();
-        let to_time = self.per_run_to_time.get(run_name).copied();
-        let run_duration_seconds = self.run_duration_seconds(run_name);
 
         let series = if let Some(series_name) = series_name {
             time_series_metric
@@ -479,8 +492,7 @@ impl ProcessedDataAccessor {
         };
 
         let stats = if let Some(stats_series) = series {
-            let (start_idx, end_idx) =
-                compute_time_diff_index(time_diff, from_time, to_time, run_duration_seconds);
+            let (start_idx, end_idx) = self.time_range_index(data_name, run_name, timestamps);
             Statistics::from_values(values_in_range(&stats_series.values, start_idx, end_idx))
         } else {
             Statistics::default()
@@ -611,50 +623,6 @@ fn resolve_wall_ms(bound_sec: i64, start_ms: i64, end_ms: i64) -> i64 {
     }
 }
 
-/// Locate the start and end index of time_diff (and the series values) based on
-/// the specified time range.
-///
-/// Negative `from_time` / `to_time` values are resolved against `run_duration_seconds` (the total
-/// recording duration in the same units as `time_diff`, typically seconds). When
-/// `run_duration_seconds` is `None`, falls back to the last value of `time_diff`.
-fn compute_time_diff_index(
-    time_diff: &[u64],
-    from_time: Option<i64>,
-    to_time: Option<i64>,
-    run_duration_seconds: Option<u64>,
-) -> (usize, usize) {
-    let resolve_negative = |v: i64| -> u64 {
-        run_duration_seconds
-            .or_else(|| time_diff.last().copied())
-            .map(|a| a.saturating_sub(v.unsigned_abs()))
-            .unwrap_or(0)
-    };
-
-    let start_idx = if let Some(from) = from_time {
-        let from_t = if from < 0 {
-            resolve_negative(from)
-        } else {
-            from as u64
-        };
-        time_diff.partition_point(|t| *t < from_t)
-    } else {
-        0
-    };
-
-    let end_idx = if let Some(to) = to_time {
-        let to_t = if to < 0 {
-            resolve_negative(to)
-        } else {
-            to as u64
-        };
-        time_diff.partition_point(|t| *t <= to_t)
-    } else {
-        time_diff.len()
-    };
-
-    (start_idx, end_idx.max(start_idx))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,14 +635,15 @@ mod tests {
         }
     }
 
+    /// A run with its timestamps given in seconds.
     fn make_series_with_stats_idx(
-        time_diff: Vec<u64>,
+        seconds: Vec<i64>,
         metrics: Vec<(&str, Vec<Series>, usize)>,
     ) -> ProcessedData {
         let mut pd = ProcessedData::new("test".to_string());
         pd.data_format = DataFormat::TimeSeries;
         let mut ts = TimeSeriesData {
-            time_diff,
+            timestamps: seconds.iter().map(|second| second * 1000).collect(),
             ..Default::default()
         };
         for (name, series_list, stats_idx) in metrics {
@@ -689,12 +658,9 @@ mod tests {
         pd
     }
 
-    fn make_processed_data(
-        time_diff: Vec<u64>,
-        metrics: Vec<(&str, Vec<Series>)>,
-    ) -> ProcessedData {
+    fn make_processed_data(seconds: Vec<i64>, metrics: Vec<(&str, Vec<Series>)>) -> ProcessedData {
         make_series_with_stats_idx(
-            time_diff,
+            seconds,
             metrics
                 .into_iter()
                 .map(|(name, series)| (name, series, 0))
@@ -702,68 +668,91 @@ mod tests {
         )
     }
 
-    // ---- compute_time_diff_index tests ----
+    // ---- time_range_index tests ----
+
+    /// time_range_index of a run with the given bounds, start and end (epoch ms).
+    fn index(
+        timestamps: &[i64],
+        from: Option<i64>,
+        to: Option<i64>,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+    ) -> (usize, usize) {
+        let bounds = |bound: Option<i64>| -> HashMap<String, i64> {
+            bound
+                .map(|bound| ("r".to_string(), bound))
+                .into_iter()
+                .collect()
+        };
+        let wall_times = |ms: Option<i64>| -> HashMap<String, TimeEnum> {
+            ms.map(|ms| {
+                let time = chrono::DateTime::from_timestamp_millis(ms).unwrap();
+                ("r".to_string(), TimeEnum::DateTime(time))
+            })
+            .into_iter()
+            .collect()
+        };
+        ProcessedDataAccessor::from_time_ranges(
+            bounds(from),
+            bounds(to),
+            wall_times(start_ms),
+            wall_times(end_ms),
+        )
+        .time_range_index("test", "r", timestamps)
+    }
+
+    /// One timestamp every 10 s, from 0 to 40 s
+    const TIMESTAMPS: [i64; 5] = [0, 10_000, 20_000, 30_000, 40_000];
 
     #[test]
     fn test_index_no_bounds() {
-        assert_eq!(
-            compute_time_diff_index(&[0, 10, 20, 30, 40], None, None, None),
-            (0, 5)
-        );
+        assert_eq!(index(&TIMESTAMPS, None, None, Some(0), None), (0, 5));
     }
 
     #[test]
     fn test_index_no_bounds_anchored() {
         assert_eq!(
-            compute_time_diff_index(&[0, 10, 20, 30, 40], None, None, Some(45)),
+            index(&TIMESTAMPS, None, None, Some(0), Some(45_000)),
             (0, 5)
         );
     }
 
     #[test]
     fn test_index_with_from() {
-        assert_eq!(
-            compute_time_diff_index(&[0, 10, 20, 30, 40], Some(15), None, None),
-            (2, 5)
-        );
+        assert_eq!(index(&TIMESTAMPS, Some(15), None, Some(0), None), (2, 5));
     }
 
     #[test]
     fn test_index_with_to() {
-        assert_eq!(
-            compute_time_diff_index(&[0, 10, 20, 30, 40], None, Some(25), None),
-            (0, 3)
-        );
+        assert_eq!(index(&TIMESTAMPS, None, Some(25), Some(0), None), (0, 3));
     }
 
     #[test]
     fn test_index_with_both() {
         assert_eq!(
-            compute_time_diff_index(&[0, 10, 20, 30, 40], Some(10), Some(30), None),
+            index(&TIMESTAMPS, Some(10), Some(30), Some(0), None),
             (1, 4)
         );
     }
 
     #[test]
-    fn test_index_exact_match() {
+    fn test_index_from_equals_to() {
+        // The time range includes its end, so it keeps that second
         assert_eq!(
-            compute_time_diff_index(&[0, 10, 20, 30, 40], Some(20), Some(20), None),
+            index(&TIMESTAMPS, Some(20), Some(20), Some(0), None),
             (2, 3)
         );
     }
 
     #[test]
     fn test_index_empty() {
-        assert_eq!(
-            compute_time_diff_index(&[], Some(5), Some(10), None),
-            (0, 0)
-        );
+        assert_eq!(index(&[], Some(5), Some(10), Some(0), None), (0, 0));
     }
 
     #[test]
     fn test_index_from_beyond_end() {
         assert_eq!(
-            compute_time_diff_index(&[0, 10, 20], Some(100), None, None),
+            index(&[0, 10_000, 20_000], Some(100), None, Some(0), None),
             (3, 3)
         );
     }
@@ -771,7 +760,7 @@ mod tests {
     #[test]
     fn test_index_to_before_start() {
         assert_eq!(
-            compute_time_diff_index(&[10, 20, 30], None, Some(5), None),
+            index(&[10_000, 20_000, 30_000], None, Some(5), Some(0), None),
             (0, 0)
         );
     }
@@ -780,41 +769,41 @@ mod tests {
     fn test_index_from_equals_first_element() {
         // from == first element → should include it
         assert_eq!(
-            compute_time_diff_index(&[10, 20, 30], Some(10), None, None),
+            index(&[10_000, 20_000, 30_000], Some(10), None, Some(0), None),
             (0, 3)
         );
     }
 
     #[test]
     fn test_index_to_equals_last_element() {
-        // to == last element → should include it
+        // to == last element → includes it
         assert_eq!(
-            compute_time_diff_index(&[10, 20, 30], None, Some(30), None),
+            index(&[10_000, 20_000, 30_000], None, Some(30), Some(0), None),
             (0, 3)
         );
     }
 
     #[test]
     fn test_index_single_element_in_range() {
-        assert_eq!(
-            compute_time_diff_index(&[42], Some(40), Some(50), None),
-            (0, 1)
-        );
+        assert_eq!(index(&[42_000], Some(40), Some(50), Some(0), None), (0, 1));
     }
 
     #[test]
     fn test_index_single_element_out_of_range() {
-        assert_eq!(
-            compute_time_diff_index(&[42], Some(50), Some(60), None),
-            (1, 1)
-        );
+        assert_eq!(index(&[42_000], Some(50), Some(60), Some(0), None), (1, 1));
     }
 
     #[test]
     fn test_index_duplicate_values() {
-        // time_diff with duplicates — all matching values should be included
+        // Timestamps with duplicates — all matching values from `from` through `to` are included
         assert_eq!(
-            compute_time_diff_index(&[10, 10, 20, 20, 30], Some(10), Some(20), None),
+            index(
+                &[10_000, 10_000, 20_000, 20_000, 30_000],
+                Some(10),
+                Some(20),
+                Some(0),
+                None
+            ),
             (0, 4)
         );
     }
@@ -823,7 +812,7 @@ mod tests {
     fn test_index_from_none_to_none() {
         // Both None → full range (same as test_index_no_bounds but explicit)
         assert_eq!(
-            compute_time_diff_index(&[5, 10, 15], None, None, None),
+            index(&[5000, 10_000, 15_000], None, None, Some(0), None),
             (0, 3)
         );
     }
@@ -832,93 +821,78 @@ mod tests {
     fn test_index_from_equals_to_not_in_array() {
         // from == to but value doesn't exist in array → empty range
         assert_eq!(
-            compute_time_diff_index(&[10, 20, 30], Some(15), Some(15), None),
+            index(&[10_000, 20_000, 30_000], Some(15), Some(15), Some(0), None),
             (1, 1)
         );
     }
 
     #[test]
     fn test_index_contiguous_range() {
-        // Typical real-world case: second-by-second time_diff
-        let td: Vec<u64> = (0..100).collect();
-        assert_eq!(
-            compute_time_diff_index(&td, Some(25), Some(74), None),
-            (25, 75)
-        );
+        // Typical real-world case: one timestamp per second
+        let td: Vec<i64> = (0..100).map(|second| second * 1000).collect();
+        assert_eq!(index(&td, Some(25), Some(74), Some(0), None), (25, 75));
     }
 
     // ---- negative index tests ----
 
     #[test]
     fn test_index_negative_from() {
-        // time_diff: [0, 10, 20, 30, 40], last=40
+        // TIMESTAMPS, last=40 s
         // from=-15 → 40-15=25 → first index where t >= 25 is index 3 (value 30)
-        assert_eq!(
-            compute_time_diff_index(&[0, 10, 20, 30, 40], Some(-15), None, None),
-            (3, 5)
-        );
+        assert_eq!(index(&TIMESTAMPS, Some(-15), None, Some(0), None), (3, 5));
     }
 
     #[test]
     fn test_index_negative_to() {
-        // time_diff: [0, 10, 20, 30, 40], last=40
+        // TIMESTAMPS, last=40 s
         // to=-15 → 40-15=25 → first index where t > 25 is index 3 (value 30), so end=3
-        assert_eq!(
-            compute_time_diff_index(&[0, 10, 20, 30, 40], None, Some(-15), None),
-            (0, 3)
-        );
+        assert_eq!(index(&TIMESTAMPS, None, Some(-15), Some(0), None), (0, 3));
     }
 
     #[test]
     fn test_index_both_negative() {
-        // time_diff: [0, 10, 20, 30, 40], last=40
+        // TIMESTAMPS, last=40 s
         // from=-30 → 40-30=10, to=-10 → 40-10=30
         // range [10, 30] → indices 1..4
         assert_eq!(
-            compute_time_diff_index(&[0, 10, 20, 30, 40], Some(-30), Some(-10), None),
+            index(&TIMESTAMPS, Some(-30), Some(-10), Some(0), None),
             (1, 4)
         );
     }
 
     #[test]
     fn test_index_negative_from_positive_to() {
-        // time_diff: [0, 10, 20, 30, 40], last=40
+        // TIMESTAMPS, last=40 s
         // from=-25 → 40-25=15, to=30
         // range [15, 30] → indices 2..4
         assert_eq!(
-            compute_time_diff_index(&[0, 10, 20, 30, 40], Some(-25), Some(30), None),
+            index(&TIMESTAMPS, Some(-25), Some(30), Some(0), None),
             (2, 4)
         );
     }
 
     #[test]
     fn test_index_negative_exceeds_range() {
-        // time_diff: [0, 10, 20], last=20
-        // from=-100 → 20-100 saturates to 0 → full range from start
+        // timestamps: [0, 10, 20], last=20
+        // from=-100 → 20-100 is before every timestamp → full range from start
         assert_eq!(
-            compute_time_diff_index(&[0, 10, 20], Some(-100), None, None),
+            index(&[0, 10_000, 20_000], Some(-100), None, Some(0), None),
             (0, 3)
         );
     }
 
     #[test]
     fn test_index_negative_on_empty() {
-        assert_eq!(
-            compute_time_diff_index(&[], Some(-5), Some(-1), None),
-            (0, 0)
-        );
+        assert_eq!(index(&[], Some(-5), Some(-1), Some(0), None), (0, 0));
     }
 
     #[test]
     fn test_index_negative_second_by_second() {
-        // Typical: 100-second recording, want last 10 seconds
-        let td: Vec<u64> = (0..100).collect();
+        // Typical: 100-second recording, -10:-1 selects seconds 89 to 98
+        let td: Vec<i64> = (0..100).map(|second| second * 1000).collect();
         // from=-10 → 99-10=89, to=-1 → 99-1=98
         // range [89, 98] → indices 89..99
-        assert_eq!(
-            compute_time_diff_index(&td, Some(-10), Some(-1), None),
-            (89, 99)
-        );
+        assert_eq!(index(&td, Some(-10), Some(-1), Some(0), None), (89, 99));
     }
 
     #[test]
@@ -926,7 +900,7 @@ mod tests {
         // from=35 (positive), to=-30 → resolves to 40-30=10
         // Resolved range [35, 10] is inverted → should return empty (start, start)
         assert_eq!(
-            compute_time_diff_index(&[0, 10, 20, 30, 40], Some(35), Some(-30), None),
+            index(&TIMESTAMPS, Some(35), Some(-30), Some(0), None),
             (4, 4)
         );
     }
@@ -935,64 +909,92 @@ mod tests {
     fn test_index_inverted_positive_range_returns_empty() {
         // Pure positive inversion: from=30, to=10
         assert_eq!(
-            compute_time_diff_index(&[0, 10, 20, 30, 40], Some(30), Some(10), None),
+            index(&TIMESTAMPS, Some(30), Some(10), Some(0), None),
             (3, 3)
         );
     }
 
-    // ---- run_duration_seconds anchor tests ----
+    // ---- run end anchor tests ----
 
     #[test]
     fn test_index_anchor_used_for_negative_bounds() {
-        // run_duration_seconds overrides time_diff.last() when resolving negative bounds.
-        // time_diff.last()=40 but anchor=100 → from=-10 resolves to 100-10=90,
+        // The run end overrides the last timestamp when resolving negative bounds.
+        // The last timestamp is 40 but the end is 100 → from=-10 resolves to 100-10=90,
         // which is past every element, so start_idx = len.
         assert_eq!(
-            compute_time_diff_index(&[0, 10, 20, 30, 40], Some(-10), None, Some(100)),
+            index(&TIMESTAMPS, Some(-10), None, Some(0), Some(100_000)),
             (5, 5)
         );
     }
 
     #[test]
     fn test_index_anchor_ignored_for_positive_bounds() {
-        // Positive bounds are interpreted as raw time_diff values; anchor has no effect.
+        // Positive bounds are relative to the run start; the end has no effect.
         assert_eq!(
-            compute_time_diff_index(&[0, 10, 20, 30, 40], Some(20), Some(30), Some(9999)),
+            index(&TIMESTAMPS, Some(20), Some(30), Some(0), Some(9_999_000)),
             (2, 4)
         );
     }
 
     #[test]
     fn test_index_to_none_ignores_anchor() {
-        // to_time=None → end_idx = time_diff.len() regardless of anchor.
-        // Even if anchor is smaller than time_diff.last(), samples past anchor are kept.
+        // to_time=None → end_idx = timestamps.len() regardless of the end.
+        // Even if the end is before the last timestamp, samples past it are kept.
         assert_eq!(
-            compute_time_diff_index(&[0, 10, 20, 30, 40], None, None, Some(20)),
+            index(&TIMESTAMPS, None, None, Some(0), Some(20_000)),
             (0, 5)
         );
     }
 
     #[test]
     fn test_index_anchor_smaller_than_last_with_negative_from() {
-        // Skew case: time_diff.last()=100 but anchor=60 (nominal collection ended
+        // Skew case: the last timestamp is 100 but the end is 60 (nominal collection ended
         // before the last recorded sample). from=-20 resolves to 60-20=40, yielding
-        // a window larger than the user likely expects given that time_diff extends
-        // past anchor. This test documents the current behavior.
-        let td: Vec<u64> = (0..=100).step_by(10).collect(); // [0,10,...,100]
+        // a window larger than the user likely expects given that the timestamps extend
+        // past the end. This test documents the current behavior.
+        let td: Vec<i64> = (0..=100_000).step_by(10_000).collect(); // [0, 10, ..., 100] s
         assert_eq!(
-            compute_time_diff_index(&td, Some(-20), None, Some(60)),
+            index(&td, Some(-20), None, Some(0), Some(60_000)),
             (4, 11) // from t=40 through t=100
         );
     }
 
     #[test]
-    fn test_index_anchor_saturates_on_large_negative() {
-        // Negative bound whose magnitude exceeds anchor saturates to 0 rather than
-        // underflowing u64.
+    fn test_index_large_negative_bound_is_before_every_timestamp() {
+        // Negative bound whose magnitude exceeds the run is before every timestamp.
         assert_eq!(
-            compute_time_diff_index(&[0, 10, 20, 30, 40], Some(-1000), None, Some(5)),
+            index(&TIMESTAMPS, Some(-1000), None, Some(0), Some(5000)),
             (0, 5)
         );
+    }
+
+    #[test]
+    fn test_index_keeps_timestamps_within_each_second() {
+        // [1, 1] keeps 1000 and 1999 ms, which are within second 1, but not 999 and 2000 ms
+        let timestamps = [999, 1000, 1999, 2000];
+        assert_eq!(index(&timestamps, Some(1), Some(1), Some(0), None), (1, 3));
+    }
+
+    #[test]
+    fn test_index_negative_bound_counts_back_from_rounded_end() {
+        // The end 4.7 s rounds down to 4 s, so -1 keeps the timestamps within seconds 3 and 4,
+        // whether they are 100 or 900 ms into each second
+        let end_ms = Some(4_700);
+        assert_eq!(
+            index(&[2_100, 3_100, 4_100], Some(-1), None, Some(0), end_ms),
+            (1, 3)
+        );
+        assert_eq!(
+            index(&[2_900, 3_900, 4_900], Some(-1), None, Some(0), end_ms),
+            (1, 3)
+        );
+    }
+
+    #[test]
+    fn test_index_falls_back_to_first_and_last_timestamps() {
+        // Without the run start and end, bounds are relative to the first and last timestamps
+        let timestamps = [5000, 6000, 7000, 8000];
+        assert_eq!(index(&timestamps, Some(1), Some(-1), None, None), (1, 3));
     }
 
     // ---- resolve_wall_ms tests ----
@@ -1105,6 +1107,32 @@ mod tests {
             .time_series_metric_stats(&pd, "run1", "cpu")
             .unwrap();
         assert_eq!((stats.min, stats.max), (2.0, 2.0));
+    }
+
+    #[test]
+    fn test_aperf_stats_ignore_time_range() {
+        let mut pd = make_processed_data(
+            vec![0, 10, 20],
+            vec![("cpu", vec![make_series("total", vec![10.0, 20.0, 30.0])])],
+        );
+        pd.data_name = get_data_name_from_type::<AperfStats>().to_string();
+        let mut accessor = ProcessedDataAccessor::from_time_ranges(
+            HashMap::from([("run1".to_string(), 10)]),
+            HashMap::from([("run1".to_string(), 10)]),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        let values: Vec<&f64> = accessor
+            .time_series_metric_values_iterator(&pd, "run1", "cpu")
+            .collect();
+        assert_eq!(values, vec![&10.0, &20.0, &30.0]);
+        let json = accessor.time_series_data_json_string(&pd);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            v["runs"]["run1"]["timestamps"],
+            serde_json::json!([0, 10000, 20000])
+        );
+        assert_eq!(v["runs"]["run1"]["metrics"]["cpu"]["stats"]["avg"], 20.0);
     }
 
     // ---- stats tests ----
@@ -1242,7 +1270,10 @@ mod tests {
         );
         let json = accessor.time_series_data_json_string(&pd);
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(v["runs"]["run1"]["time_diff"], serde_json::json!([10, 20]));
+        assert_eq!(
+            v["runs"]["run1"]["timestamps"],
+            serde_json::json!([10000, 20000])
+        );
         assert_eq!(
             report_metric_values(&v["runs"]["run1"]["metrics"]["cpu"]),
             vec![Some(20.0), Some(30.0)]
@@ -1396,7 +1427,7 @@ mod tests {
             HashMap::new(),
         );
 
-        // Only the points at time_diff 10 and 20 are in range.
+        // Only the points at 10 s and 20 s are in range.
         let metric_stats = accessor.time_series_metric_stats(&pd, "run1", "m").unwrap();
         assert_eq!(metric_stats.min, 2.0);
         assert_eq!(metric_stats.max, 3.0);

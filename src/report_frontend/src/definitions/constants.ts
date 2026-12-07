@@ -8,7 +8,7 @@ export const NUM_METRICS_PER_PAGE = 20;
 /**
  * The maximum cache size (bytes) of the decoded values of the recently viewed metrics.
  */
-export const DECODED_VALUES_CACHE_BYTES = 512 * 2 ** 20;
+export const DECODED_VALUES_CACHE_BYTES = 2 ** 30;
 
 /**
  * The maximum number of series allowed to be included in a metric graph (if

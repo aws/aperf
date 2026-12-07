@@ -216,7 +216,10 @@ fn test_legacy_format_comprehensive() {
 
     // Time diffs are 1s intervals.
     for sample in 0..100 {
-        assert_eq!(ts.time_diff[sample], sample as u64);
+        assert_eq!(
+            ts.timestamps[sample] - ts.timestamps[0],
+            sample as i64 * 1000
+        );
     }
 }
 
@@ -396,7 +399,8 @@ fn test_grouped_single_metric_multi_cpu() {
     approx(agg.values[1], 6000.0 / 3000.0, "agg s1");
     approx(agg.values[2], 6000.0 / 4500.0, "agg s2");
 
-    assert_eq!(ts.time_diff, vec![0, 1, 2]);
+    let t0 = ts.timestamps[0];
+    assert_eq!(ts.timestamps, [t0, t0 + 1000, t0 + 2000]);
 }
 
 #[test]
@@ -518,7 +522,8 @@ fn test_grouped_frozen_time_running_sample_skipped() {
     let cpu0 = series(&ts.metrics["ipc"], "CPU0");
     // Only s0 and s2 produced points (s1 dropped).
     assert_eq!(cpu0.values.len(), 3);
-    assert_eq!(ts.time_diff, vec![0, 1, 2]);
+    let t0 = ts.timestamps[0];
+    assert_eq!(ts.timestamps, [t0, t0 + 1000, t0 + 2000]);
     approx(cpu0.values[0], 2.0, "frozen-tr s0");
     assert!(cpu0.values[1].is_nan());
     approx(cpu0.values[2], 2.0, "frozen-tr s2");

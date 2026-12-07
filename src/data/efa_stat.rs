@@ -207,11 +207,10 @@ impl EfaStat {
 impl ProcessData for EfaStat {
     fn process_raw_data(
         &mut self,
-        report_params: &ReportParams,
+        _report_params: &ReportParams,
         raw_data: Vec<Data>,
     ) -> Result<AperfData> {
-        let mut time_series_data_processor =
-            time_series_data_processor_with_average_aggregate!(report_params.collection_start);
+        let mut time_series_data_processor = time_series_data_processor_with_average_aggregate!();
 
         for buffer in raw_data {
             let raw_value = match buffer {

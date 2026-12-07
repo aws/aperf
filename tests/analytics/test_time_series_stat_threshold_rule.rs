@@ -272,7 +272,7 @@ fn test_multiple_series_uses_aggregate() {
 
 #[test]
 fn test_time_range_changes_stat() {
-    // Values: [10, 20, 30, 90, 90, 90]  (time_diff: [0,1,2,3,4,5])
+    // Values: [10, 20, 30, 90, 90, 90] at seconds [0,1,2,3,4,5]
     let ts_data =
         create_time_series_data(vec![("metric1", vec![10.0, 20.0, 30.0, 90.0, 90.0, 90.0])]);
     let mut processed_data =
@@ -298,7 +298,7 @@ fn test_time_range_changes_stat() {
     );
     assert_eq!(findings.num_runs_with_findings(), 1);
 
-    // Time range 0:2 → [10,20,30], avg = 20 → no finding
+    // Time range 0:2 → [10,20], avg = 15 → no finding
     let mut accessor = ProcessedDataAccessor::from_time_ranges(
         HashMap::from([("run1".to_string(), 0)]),
         HashMap::from([("run1".to_string(), 2)]),
@@ -309,7 +309,7 @@ fn test_time_range_changes_stat() {
     rule.analyze(&mut findings2, &mut processed_data, &mut accessor);
     assert_eq!(findings2.num_runs_with_findings(), 0);
 
-    // Time range 3:5 → [90,90,90], avg = 90 → finding
+    // Time range 3:5 → [90,90], avg = 90 → finding
     let mut accessor2 = ProcessedDataAccessor::from_time_ranges(
         HashMap::from([("run1".to_string(), 3)]),
         HashMap::from([("run1".to_string(), 5)]),
@@ -364,7 +364,7 @@ fn test_time_range_multi_run() {
     assert!(findings.has_findings_for_run("run2"));
     assert!(!findings.has_findings_for_run("run3"));
 
-    // Time range 0:2 → run1 avg=20, run2 avg=90, run3 avg=40 → only run2
+    // Time range 0:2 → run1 avg=15, run2 avg=90, run3 avg=40 → only run2
     let mut accessor = ProcessedDataAccessor::from_time_ranges(
         HashMap::from([
             ("run1".to_string(), 0),
@@ -384,7 +384,7 @@ fn test_time_range_multi_run() {
     assert_eq!(findings2.num_runs_with_findings(), 1);
     assert!(findings2.has_findings_for_run("run2"));
 
-    // Time range 3:5 → run1 avg=90, run2 avg=20, run3 avg=40 → only run1
+    // Time range 3:5 → run1 avg=90, run2 avg=15, run3 avg=40 → only run1
     let mut accessor2 = ProcessedDataAccessor::from_time_ranges(
         HashMap::from([
             ("run1".to_string(), 3),

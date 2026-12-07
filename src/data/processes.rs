@@ -155,7 +155,7 @@ impl ProcessData for Processes {
         raw_data: Vec<Data>,
     ) -> Result<AperfData> {
         let mut time_series_data_processor =
-            time_series_data_processor_with_max_series_aggregate!(report_params.collection_start);
+            time_series_data_processor_with_max_series_aggregate!();
 
         let raw_values: Vec<&ProcessesRaw> = raw_data
             .iter()
@@ -175,7 +175,7 @@ impl ProcessData for Processes {
         let mut ticks_per_second_option: Option<f64> = None;
 
         for raw_value in raw_values {
-            // If multiple data were added at the same time diff, only keep the last one
+            // If multiple data were added within the same second, only keep the last one.
             // Since processes data is collected once again at the end of collection,
             // this could happen if the finish stage completed fast.
             if let Some(&(last_raw_value, _)) = kept_samples.last() {

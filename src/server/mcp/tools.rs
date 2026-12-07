@@ -12,6 +12,8 @@ use tokio::sync::Mutex;
 
 use crate::data::common::data_formats::{AperfData, DataFormat, ProcessedData};
 use crate::data::common::processed_data_accessor::ProcessedDataAccessor;
+use crate::data::TimeEnum;
+use chrono::DateTime;
 
 use super::report::{self, LoadedReport};
 
@@ -384,33 +386,36 @@ impl AperfMcpServer {
             processed_data.runs.keys().collect()
         };
 
-        // Build ProcessedDataAccessor with time-range support
-        let mut accessor = if req.from_time.is_some() || req.to_time.is_some() {
-            let from_map: HashMap<String, i64> = if let Some(from) = req.from_time {
-                selected_run_ids
-                    .iter()
-                    .map(|&rid| (rid.clone(), from))
-                    .collect()
-            } else {
-                HashMap::new()
-            };
-            let to_map: HashMap<String, i64> = if let Some(to) = req.to_time {
-                selected_run_ids
-                    .iter()
-                    .map(|&rid| (rid.clone(), to))
-                    .collect()
-            } else {
-                HashMap::new()
-            };
-            ProcessedDataAccessor::from_time_ranges(
-                from_map,
-                to_map,
-                HashMap::new(),
-                HashMap::new(),
-            )
+        // Build ProcessedDataAccessor with time-range support, counting from every run's start
+        let from_map: HashMap<String, i64> = if let Some(from) = req.from_time {
+            selected_run_ids
+                .iter()
+                .map(|&rid| (rid.clone(), from))
+                .collect()
         } else {
-            ProcessedDataAccessor::new()
+            HashMap::new()
         };
+        let to_map: HashMap<String, i64> = if let Some(to) = req.to_time {
+            selected_run_ids
+                .iter()
+                .map(|&rid| (rid.clone(), to))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let run_start_end_ms = read_run_start_end_ms(target_file.parent().unwrap_or(&target_file));
+        let wall_time =
+            |ms: Option<i64>| Some(TimeEnum::DateTime(DateTime::from_timestamp_millis(ms?)?));
+        let start_times = run_start_end_ms
+            .iter()
+            .filter_map(|(run, (start_ms, _))| Some((run.clone(), wall_time(*start_ms)?)))
+            .collect();
+        let end_times = run_start_end_ms
+            .iter()
+            .filter_map(|(run, (_, end_ms))| Some((run.clone(), wall_time(*end_ms)?)))
+            .collect();
+        let mut accessor =
+            ProcessedDataAccessor::from_time_ranges(from_map, to_map, start_times, end_times);
 
         match processed_data.data_format {
             DataFormat::TimeSeries => {
@@ -453,7 +458,10 @@ impl AperfMcpServer {
                         // Resolve series based on cpu_ids filtering or averaging
                         let resolved = resolve_typed_series(
                             metric,
-                            &ts_data.time_diff,
+                            &seconds_since_start(
+                                &ts_data.timestamps,
+                                run_start_end_ms.get(rid.as_str()).and_then(|times| times.0),
+                            ),
                             &req.cpu_ids,
                             &req.metric_name,
                             &accessor,
@@ -1350,12 +1358,22 @@ impl ServerHandler for AperfMcpServer {
 use crate::computations::round_to_decimals;
 use crate::data::common::data_formats::{Series, TimeSeriesMetric};
 
-/// The (time, value) pairs of a series, without the times it has no value at.
+/// The timestamps in seconds since the run's start (or its first timestamp), which is how the tool
+/// outputs show time.
+fn seconds_since_start(timestamps: &[i64], start_ms: Option<i64>) -> Vec<f64> {
+    let start_ms = start_ms.or(timestamps.first().copied()).unwrap_or(0);
+    timestamps
+        .iter()
+        .map(|&timestamp| (timestamp - start_ms) as f64 / 1000.0)
+        .collect()
+}
+
+/// The (seconds, value) pairs of a series, without the times it has no value at.
 fn series_points<'a>(
-    time_diff: &'a [u64],
+    seconds: &'a [f64],
     series: &'a Series,
-) -> impl Iterator<Item = (u64, f64)> + 'a {
-    time_diff
+) -> impl Iterator<Item = (f64, f64)> + 'a {
+    seconds
         .iter()
         .copied()
         .zip(series.values.iter().copied())
@@ -1363,14 +1381,11 @@ fn series_points<'a>(
 }
 
 /// Returns the JSON of series in the tool outputs.
-fn to_series_json<'a>(
-    time_diff: &[u64],
-    all_series: impl IntoIterator<Item = &'a Series>,
-) -> Value {
+fn to_series_json<'a>(seconds: &[f64], all_series: impl IntoIterator<Item = &'a Series>) -> Value {
     all_series
         .into_iter()
         .map(|series| {
-            let (times, values): (Vec<u64>, Vec<f64>) = series_points(time_diff, series)
+            let (times, values): (Vec<f64>, Vec<f64>) = series_points(seconds, series)
                 .map(|(time, value)| (time, round_to_decimals(value, 2)))
                 .unzip();
             let mut json = json!({
@@ -1395,7 +1410,7 @@ struct ResolvedTypedSeries {
 /// Resolve series from a typed TimeSeriesMetric, applying cpu_ids filtering or averaging.
 fn resolve_typed_series(
     metric: &TimeSeriesMetric,
-    run_time_diff: &[u64],
+    run_seconds: &[f64],
     cpu_ids: &Option<Vec<String>>,
     metric_name: &str,
     _accessor: &ProcessedDataAccessor,
@@ -1422,10 +1437,8 @@ fn resolve_typed_series(
                     ids, available
                 ));
             }
-            let (time_diff, values) = series_points(run_time_diff, filtered[0])
-                .map(|(time, value)| (time as f64, value))
-                .unzip();
-            let series_json = to_series_json(run_time_diff, filtered.iter().copied());
+            let (time_diff, values) = series_points(run_seconds, filtered[0]).unzip();
+            let series_json = to_series_json(run_seconds, filtered.iter().copied());
             Ok(ResolvedTypedSeries {
                 series_json,
                 values,
@@ -1433,21 +1446,19 @@ fn resolve_typed_series(
             })
         } else {
             // Average across all series
-            let (averaged, td) = average_typed_series(&metric.series, run_time_diff, metric_name)?;
+            let (averaged, td) = average_typed_series(&metric.series, run_seconds, metric_name)?;
             let avg_series =
                 json!([{"series_name": "averaged", "time_diff": td, "values": averaged}]);
             Ok(ResolvedTypedSeries {
                 series_json: avg_series,
                 values: averaged,
-                time_diff: td.iter().map(|&x| x as f64).collect(),
+                time_diff: td,
             })
         }
     } else {
         // Single series
-        let (time_diff, values) = series_points(run_time_diff, &metric.series[0])
-            .map(|(time, value)| (time as f64, value))
-            .unzip();
-        let series_json = to_series_json(run_time_diff, &metric.series);
+        let (time_diff, values) = series_points(run_seconds, &metric.series[0]).unzip();
+        let series_json = to_series_json(run_seconds, &metric.series);
         Ok(ResolvedTypedSeries {
             series_json,
             values,
@@ -1458,9 +1469,9 @@ fn resolve_typed_series(
 
 fn average_typed_series(
     series: &[Series],
-    run_time_diff: &[u64],
+    run_seconds: &[f64],
     metric_name: &str,
-) -> Result<(Vec<f64>, Vec<u64>), String> {
+) -> Result<(Vec<f64>, Vec<f64>), String> {
     if series.is_empty() || series[0].values.is_empty() {
         return Err(format!(
             "Error: No values in time series for '{}'",
@@ -1469,7 +1480,7 @@ fn average_typed_series(
     }
     let mut averaged = Vec::new();
     let mut td = Vec::new();
-    for (i, &time) in run_time_diff.iter().enumerate() {
+    for (i, &time) in run_seconds.iter().enumerate() {
         let mut sum = 0.0;
         let mut count = 0usize;
         for s in series {
@@ -1490,13 +1501,42 @@ fn average_typed_series(
 // Helper: load a JS file into ProcessedData
 // ---------------------------------------------------------------------------
 
+/// The collection start and end (epoch ms) of every run in the report's runs.js. Older reports only
+/// list the run names, and their timestamps count from the collection start.
+fn read_run_start_end_ms(
+    data_dir: &std::path::Path,
+) -> HashMap<String, (Option<i64>, Option<i64>)> {
+    let runs: Vec<Value> = std::fs::read_to_string(data_dir.join("runs.js"))
+        .ok()
+        .and_then(|content| super::js_parser::extract_json_from_js(&content))
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    runs.iter()
+        .filter_map(|run| match run {
+            Value::String(name) => Some((name.clone(), (Some(0), None))),
+            _ => Some((
+                run["name"].as_str()?.to_string(),
+                (
+                    run["collection_start_ms"].as_i64(),
+                    run["collection_end_ms"].as_i64(),
+                ),
+            )),
+        })
+        .collect()
+}
+
 /// Read a JS file, strip the variable prefix, and deserialize into ProcessedData.
 fn load_processed_data(path: &std::path::Path) -> Result<ProcessedData, String> {
     let content =
         std::fs::read_to_string(path).map_err(|e| format!("Error reading file: {}", e))?;
     let json_str = super::js_parser::extract_json_from_js(&content)
         .ok_or_else(|| format!("Error: No data found in {}", path.display()))?;
-    super::js_parser::parse_processed_data(&json_str)
+    // The times of older time-series data count from the run starts in runs.js
+    let run_start_ms = read_run_start_end_ms(path.parent().unwrap_or(path))
+        .into_iter()
+        .filter_map(|(run, (start_ms, _))| Some((run, start_ms?)))
+        .collect();
+    super::js_parser::parse_processed_data(&json_str, &run_start_ms)
         .map_err(|e| format!("Error deserializing ProcessedData: {}", e))
 }
 
@@ -2403,6 +2443,32 @@ mod tests {
         assert!(stats.avg > 0.0);
         assert!(stats.max >= stats.avg);
         assert!(stats.min <= stats.avg);
+    }
+
+    #[test]
+    fn test_load_processed_data_old_format_counts_from_run_start() {
+        // Older time-series data counts from collection_start_ms in runs.js
+        let data_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            data_dir.path().join("runs.js"),
+            r#"runs_raw = [{"name":"test_run","collection_start_ms":1763000000000,"collection_end_ms":1763000003000}]"#,
+        )
+        .unwrap();
+        let target = data_dir.path().join("cpu_utilization.js");
+        std::fs::copy(
+            test_data_base().join("metric_files/cpu_utilization.js"),
+            &target,
+        )
+        .unwrap();
+
+        let pd = load_processed_data(&target).unwrap();
+        let AperfData::TimeSeries(run) = &pd.runs["test_run"] else {
+            panic!("test_run is not time-series data");
+        };
+        assert_eq!(
+            run.timestamps,
+            vec![1763000000000, 1763000001000, 1763000002000]
+        );
     }
 
     #[test]

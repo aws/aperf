@@ -54,6 +54,7 @@ fn generate_memalloc_raw_data(
 ) -> Vec<Data> {
     let mut raw_data = Vec::new();
 
+    let base_time = Utc::now();
     for (sample_idx, expected_stats) in expected_per_sample_stats.iter().enumerate() {
         let mut buddyinfo_data = String::new();
         for (zone, orders) in &expected_stats.buddyinfo {
@@ -130,7 +131,7 @@ fn generate_memalloc_raw_data(
         }
 
         let time = TimeEnum::DateTime(
-            Utc::now() + chrono::Duration::seconds((sample_idx as i64) * (interval_seconds as i64)),
+            base_time + chrono::Duration::seconds((sample_idx as i64) * (interval_seconds as i64)),
         );
 
         raw_data.push(Data::MemallocDataRaw(MemallocDataRaw {
@@ -477,9 +478,11 @@ fn test_process_all_data_types() {
             .any(|k| k.starts_with("SlabInfo")));
 
         // Verify time progression
-        assert_eq!(time_series_data.time_diff.len(), 10);
-        assert_eq!(time_series_data.time_diff[0], 0);
-        assert_eq!(time_series_data.time_diff[9], 9);
+        assert_eq!(time_series_data.timestamps.len(), 10);
+        assert_eq!(
+            time_series_data.timestamps[9] - time_series_data.timestamps[0],
+            9000
+        );
     } else {
         panic!("Expected TimeSeries data");
     }

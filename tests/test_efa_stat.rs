@@ -505,7 +505,8 @@ fn test_efa_time_progression_multi_driver() {
     let mut efa = EfaStat::new();
     let ts = unwrap_time_series(efa.process_raw_data(&ReportParams::new(), raw).unwrap());
 
-    assert_eq!(ts.time_diff, vec![0, 3, 6]);
+    let t0 = ts.timestamps[0];
+    assert_eq!(ts.timestamps, [t0, t0 + 3000, t0 + 6000]);
 }
 
 #[test]

@@ -38,7 +38,7 @@ export interface ReportData {
 // TimeSeriesData and TimeSeriesMetric below are in their storage format.
 // Refer to how they are written into JSONs in src/data/common/processed_data_accessor.rs
 export interface TimeSeriesData {
-  readonly time_diff: number[];
+  readonly timestamps: number[];
   readonly metrics: { [key in string]: TimeSeriesMetric };
   readonly sorted_metric_names: string[];
 }

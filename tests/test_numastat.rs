@@ -30,6 +30,7 @@ fn generate_numastat_raw_data(
 ) -> Vec<Data> {
     let mut raw_data = Vec::new();
 
+    let base_time = Utc::now();
     for (sample_idx, expected_stats) in expected_per_sample_stats.iter().enumerate() {
         let mut numastat_data = String::new();
 
@@ -42,7 +43,7 @@ fn generate_numastat_raw_data(
 
         let raw_numastat = NumastatRaw {
             time: TimeEnum::DateTime(
-                Utc::now()
+                base_time
                     + chrono::Duration::seconds((sample_idx as i64) * (interval_seconds as i64)),
             ),
             data: numastat_data,

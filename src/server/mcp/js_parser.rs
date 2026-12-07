@@ -94,7 +94,7 @@ struct ReportTimeSeriesData {
 
 #[derive(Deserialize)]
 struct ReportTimeSeriesRun {
-    time_diff: Vec<u64>,
+    timestamps: Vec<i64>,
     metrics: HashMap<String, ReportTimeSeriesMetric>,
     #[serde(default)]
     sorted_metric_names: Vec<String>,
@@ -147,24 +147,28 @@ struct OldReportSeries {
 }
 
 /// Parses the JSON of a processed data in the report into [`ProcessedData`]. Time-series data in
-/// the report has the times of all series once per run, and the values of all series at these
-/// times (NaN where a series has no value) in the base64 chunks of a zlib stream of little-endian
-/// f64s, see `ProcessedDataAccessor::time_series_data_json_string`. Older reports, with the times
-/// and values of every series, are also supported.
-pub fn parse_processed_data(json: &str) -> Result<ProcessedData> {
+/// the report has the timestamps of all series once per run, and the values of all series at these
+/// timestamps (NaN where a series has no value) in the base64 chunks of a zlib stream of
+/// little-endian f64s, see `ProcessedDataAccessor::time_series_data_json_string`. Older reports,
+/// with the times and values of every series, are also supported, and their times count from the
+/// run starts (epoch ms) in `run_start_ms`.
+pub fn parse_processed_data(
+    json: &str,
+    run_start_ms: &HashMap<String, i64>,
+) -> Result<ProcessedData> {
     let report: ReportTimeSeriesData = match serde_json::from_str(json) {
         Ok(report) => report,
         // Not time-series data, or the time-series data of an older report
-        Err(_) => return parse_old_processed_data(json),
+        Err(_) => return parse_old_processed_data(json, run_start_ms),
     };
     let mut processed_data = ProcessedData::new(report.data_name);
     processed_data.data_format = report.data_format;
     processed_data.run_errors = report.run_errors;
     for (run_name, run) in report.runs {
-        let num_times = run.time_diff.len();
+        let num_times = run.timestamps.len();
         let mut time_series_data = TimeSeriesData {
             metrics: HashMap::new(),
-            time_diff: run.time_diff,
+            timestamps: run.timestamps,
             sorted_metric_names: run.sorted_metric_names,
         };
         for (metric_name, metric) in run.metrics {
@@ -198,8 +202,11 @@ pub fn parse_processed_data(json: &str) -> Result<ProcessedData> {
 }
 
 /// Parses the JSON of a processed data in older reports, whose time-series data has the times and
-/// values of every series.
-fn parse_old_processed_data(json: &str) -> Result<ProcessedData> {
+/// values of every series. The times count from the run's start in `run_start_ms` (0 if missing).
+fn parse_old_processed_data(
+    json: &str,
+    run_start_ms: &HashMap<String, i64>,
+) -> Result<ProcessedData> {
     let Ok(report) = serde_json::from_str::<OldReportTimeSeriesData>(json) else {
         // Not time-series data
         return Ok(serde_json::from_str(json)?);
@@ -208,6 +215,7 @@ fn parse_old_processed_data(json: &str) -> Result<ProcessedData> {
     processed_data.data_format = report.data_format;
     processed_data.run_errors = report.run_errors;
     for (run_name, run) in report.runs {
+        let start_ms = run_start_ms.get(&run_name).copied().unwrap_or(0);
         let mut time_series_data = TimeSeriesData {
             sorted_metric_names: run.sorted_metric_names,
             ..Default::default()
@@ -220,9 +228,14 @@ fn parse_old_processed_data(json: &str) -> Result<ProcessedData> {
                 .metrics
                 .insert(metric_name.clone(), time_series_metric);
             for series in metric.series {
+                // Older reports have seconds since the collection start
+                let timestamps: Vec<i64> = series
+                    .time_diff
+                    .iter()
+                    .map(|&time| start_ms + time as i64 * 1000)
+                    .collect();
                 // Merging can move the values of the series already added to the data
-                let values =
-                    merge_time_diff(&mut time_series_data, &series.time_diff, &series.values);
+                let values = merge_timestamps(&mut time_series_data, &timestamps, &series.values);
                 time_series_data
                     .metrics
                     .get_mut(&metric_name)
@@ -242,35 +255,36 @@ fn parse_old_processed_data(json: &str) -> Result<ProcessedData> {
     Ok(processed_data)
 }
 
-/// Merges the times of a series into the times of the time-series data, and moves the values of
-/// all series in the data to the merged times. Returns the values of the series at the merged times.
-fn merge_time_diff(
+/// Merges the timestamps of a series into the timestamps of the time-series data, and moves the
+/// values of all series in the data to the merged timestamps. Returns the values of the series at
+/// the merged timestamps.
+fn merge_timestamps(
     time_series_data: &mut TimeSeriesData,
-    time_diff: &[u64],
+    timestamps: &[i64],
     values: &[f64],
 ) -> Vec<f64> {
-    let old_time_diff = std::mem::take(&mut time_series_data.time_diff);
-    let merged_time_diff = &mut time_series_data.time_diff;
-    // Where the old times and the times of the series are in the merged times
+    let old_timestamps = std::mem::take(&mut time_series_data.timestamps);
+    let merged_timestamps = &mut time_series_data.timestamps;
+    // Where the old timestamps and the timestamps of the series are in the merged timestamps
     let (mut old_indices, mut indices) = (Vec::new(), Vec::new());
     let (mut i, mut j) = (0, 0);
-    while let Some(&time) = [old_time_diff.get(i), time_diff.get(j)]
+    while let Some(&timestamp) = [old_timestamps.get(i), timestamps.get(j)]
         .into_iter()
         .flatten()
         .min()
     {
-        if old_time_diff.get(i) == Some(&time) {
-            old_indices.push(merged_time_diff.len());
+        if old_timestamps.get(i) == Some(&timestamp) {
+            old_indices.push(merged_timestamps.len());
             i += 1;
         }
-        if time_diff.get(j) == Some(&time) {
-            indices.push(merged_time_diff.len());
+        if timestamps.get(j) == Some(&timestamp) {
+            indices.push(merged_timestamps.len());
             j += 1;
         }
-        merged_time_diff.push(time);
+        merged_timestamps.push(timestamp);
     }
 
-    let num_times = merged_time_diff.len();
+    let num_times = merged_timestamps.len();
     let move_values = |values: &[f64], indices: &[usize]| {
         let mut moved_values = vec![f64::NAN; num_times];
         for (&index, &value) in indices.iter().zip(values) {
@@ -278,7 +292,7 @@ fn merge_time_diff(
         }
         moved_values
     };
-    if num_times > old_time_diff.len() {
+    if num_times > old_timestamps.len() {
         for series in time_series_data
             .metrics
             .values_mut()
@@ -360,7 +374,7 @@ mod tests {
         };
         // s2 has no value at time 0, a non-finite value, and ends before the last time
         let mut time_series_data = TimeSeriesData {
-            time_diff: vec![0, 1, 2],
+            timestamps: vec![1000, 2000, 3000],
             ..Default::default()
         };
         for (metric_name, series, stats_series_idx) in [
@@ -398,11 +412,11 @@ mod tests {
             .insert("run1".to_string(), AperfData::TimeSeries(time_series_data));
         let json = ProcessedDataAccessor::new().json_string(&processed_data);
 
-        let parsed = parse_processed_data(&json).unwrap();
+        let parsed = parse_processed_data(&json, &HashMap::new()).unwrap();
         let AperfData::TimeSeries(run) = &parsed.runs["run1"] else {
             panic!("run1 is not time-series data");
         };
-        assert_eq!(run.time_diff, vec![0, 1, 2]);
+        assert_eq!(run.timestamps, vec![1000, 2000, 3000]);
         assert_eq!(run.sorted_metric_names, vec!["a", "b"]);
         let a = &run.metrics["a"].series;
         assert_eq!(a[0].values, vec![1.0, 2.2346, 3.0]);
@@ -415,13 +429,14 @@ mod tests {
 
     #[test]
     fn test_parse_old_time_series_data() {
-        // s1 has values at times 0 and 2, s2 at times 1 and 2
+        // s1 has values at times 0 and 2, s2 at times 1 and 2, counting from the run's start
         let json = r#"{"data_name":"test","data_format":"time_series","runs":{"run1":{"metrics":{"m":{"metric_name":"m","series":[{"series_name":"s1","time_diff":[0,2],"values":[1.0,2.0]},{"series_name":"s2","time_diff":[1,2],"values":[3.0,4.0],"is_aggregate":true}],"value_range":[1,4],"stats":{"avg":2.5}}},"sorted_metric_names":["m"]}}}"#;
-        let parsed = parse_processed_data(json).unwrap();
+        let parsed =
+            parse_processed_data(json, &HashMap::from([("run1".to_string(), 10_000)])).unwrap();
         let AperfData::TimeSeries(run) = &parsed.runs["run1"] else {
             panic!("run1 is not time-series data");
         };
-        assert_eq!(run.time_diff, vec![0, 1, 2]);
+        assert_eq!(run.timestamps, vec![10_000, 11_000, 12_000]);
         let series = &run.metrics["m"].series;
         assert_eq!(series[0].values[0], 1.0);
         assert!(series[0].values[1].is_nan());

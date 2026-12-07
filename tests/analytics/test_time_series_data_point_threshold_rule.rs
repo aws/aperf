@@ -253,7 +253,7 @@ fn test_negative_score() {
 
 #[test]
 fn test_time_range_filters_data_points() {
-    // Values: [10, 20, 30, 60, 70, 80, 10, 20]  (time_diff: [0,1,2,3,4,5,6,7])
+    // Values: [10, 20, 30, 60, 70, 80, 10, 20] at seconds [0,1,2,3,4,5,6,7]
     let ts_data = create_time_series_data(vec![(
         "metric1",
         vec![10.0, 20.0, 30.0, 60.0, 70.0, 80.0, 10.0, 20.0],
@@ -280,7 +280,7 @@ fn test_time_range_filters_data_points() {
     );
     assert_eq!(findings.num_runs_with_findings(), 1);
 
-    // Time range 0:2 → only [10,20,30] → no finding
+    // Time range 0:2 → only [10,20] → no finding
     let mut accessor = ProcessedDataAccessor::from_time_ranges(
         HashMap::from([("run1".to_string(), 0)]),
         HashMap::from([("run1".to_string(), 2)]),
@@ -291,7 +291,7 @@ fn test_time_range_filters_data_points() {
     rule.analyze(&mut findings2, &mut processed_data, &mut accessor);
     assert_eq!(findings2.num_runs_with_findings(), 0);
 
-    // Time range 3:5 → [60,70,80] → finding
+    // Time range 3:5 → [60,70] → finding
     let mut accessor2 = ProcessedDataAccessor::from_time_ranges(
         HashMap::from([("run1".to_string(), 3)]),
         HashMap::from([("run1".to_string(), 5)]),
@@ -342,7 +342,7 @@ fn test_time_range_multi_run() {
     );
     assert_eq!(findings.num_runs_with_findings(), 3);
 
-    // Time range 0:1 → only run3 has spikes (60,70)
+    // Time range 0:1 → only run3 has a spike (60)
     let mut accessor = ProcessedDataAccessor::from_time_ranges(
         HashMap::from([
             ("run1".to_string(), 0),
@@ -362,7 +362,7 @@ fn test_time_range_multi_run() {
     assert_eq!(findings2.num_runs_with_findings(), 1);
     assert!(findings2.has_findings_for_run("run3"));
 
-    // Time range 4:5 → only run2 has spikes (80,90)
+    // Time range 4:5 → only run2 has a spike (80)
     let mut accessor2 = ProcessedDataAccessor::from_time_ranges(
         HashMap::from([
             ("run1".to_string(), 4),

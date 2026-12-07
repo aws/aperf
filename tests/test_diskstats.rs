@@ -528,7 +528,8 @@ mod diskstats_tests {
                     }
                 }
             }
-            assert_eq!(time_series_data.time_diff, vec![0, 1, 2]);
+            let t0 = time_series_data.timestamps[0];
+            assert_eq!(time_series_data.timestamps, [t0, t0 + 1000, t0 + 2000]);
         } else {
             panic!("Expected TimeSeries data");
         }

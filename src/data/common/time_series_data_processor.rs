@@ -26,8 +26,8 @@ impl TimeSeriesDataAggregateMode {
 pub struct TimeSeriesDataProcessor {
     // For logging purposes
     data_name: &'static str,
-    // Store the data value at the previous snapshot along with its time_diff - for accumulative data
-    prev_data_points: HashMap<String, HashMap<String, (f64, u64)>>,
+    // Store the data value at the previous snapshot along with its timestamp - for accumulative data
+    prev_data_points: HashMap<String, HashMap<String, (f64, i64)>>,
     // Map<metric name, Map<series name, series>> for quick access of a series
     per_metric_series: HashMap<String, HashMap<String, Series>>,
     // Map<metric name, (max value, min value)> for the eventual computation of the value range
@@ -39,12 +39,10 @@ pub struct TimeSeriesDataProcessor {
     // Map<metric name, (sum, count)> - used to compute the sum or average of a metric
     // at a snapshot (will be cleared at every timestamp)
     per_metric_sum_count: HashMap<String, (f64, usize)>,
-    // The initial timestamp, for the computation of every time_diff
-    time_zero: Option<TimeEnum>,
-    // The time_diff of the current snapshot
-    cur_time_diff: u64,
-    // The time_diff of every snapshot, where the last one is the current snapshot
-    time_diff: Vec<u64>,
+    // The timestamp (epoch milliseconds) of the current snapshot
+    cur_timestamp: i64,
+    // The timestamp of every snapshot, where the last one is the current snapshot
+    timestamps: Vec<i64>,
     // Whether the first accumulative value, where there is no previous value to compute the delta,
     // should be ignored (the delta is 0) or used (the delta is the value itself).
     ignore_first_accumulative_value: bool,
@@ -63,11 +61,7 @@ pub struct TimeSeriesDataProcessor {
 }
 
 impl TimeSeriesDataProcessor {
-    pub fn new(
-        data_name: &'static str,
-        aggregate_mode: TimeSeriesDataAggregateMode,
-        time_zero: Option<TimeEnum>,
-    ) -> Self {
+    pub fn new(data_name: &'static str, aggregate_mode: TimeSeriesDataAggregateMode) -> Self {
         TimeSeriesDataProcessor {
             data_name,
             prev_data_points: HashMap::new(),
@@ -76,9 +70,8 @@ impl TimeSeriesDataProcessor {
             aggregate_mode,
             aggregate_series_name: None,
             per_metric_sum_count: HashMap::new(),
-            time_zero,
-            cur_time_diff: 0,
-            time_diff: Vec::new(),
+            cur_timestamp: 0,
+            timestamps: Vec::new(),
             ignore_first_accumulative_value: true,
             decreasing_accumulative_data: HashMap::new(),
             fixed_value_range: None,
@@ -111,12 +104,12 @@ impl TimeSeriesDataProcessor {
     /// Invoked before processing the data at the next snapshot, when all the data in the
     /// previous snapshot have been processed
     pub fn proceed_to_time(&mut self, time: TimeEnum) {
-        self.finalize_cur_time_diff();
-        self.cur_time_diff = match time - *self.time_zero.get_or_insert(time) {
-            TimeEnum::TimeDiff(_time_diff) => _time_diff,
-            TimeEnum::DateTime(_) => panic!("Unexpected TimeEnum diff"),
+        self.finalize_cur_snapshot();
+        self.cur_timestamp = match time {
+            TimeEnum::DateTime(time) => time.timestamp_millis(),
+            TimeEnum::TimeDiff(_) => panic!("Unexpected TimeEnum"),
         };
-        self.time_diff.push(self.cur_time_diff);
+        self.timestamps.push(self.cur_timestamp);
     }
 
     /// Register a derived metric that will be automatically computed from the values of
@@ -202,7 +195,7 @@ impl TimeSeriesDataProcessor {
             || self.aggregate_mode == TimeSeriesDataAggregateMode::Sum
         {
             // Keeps track of the sum and count of all series in every metric to
-            // compute the average value at the end of current time_diff, so that
+            // compute the average value at the end of current snapshot, so that
             // it can be used as the value of the aggregate series
             let (sum, count) = self
                 .per_metric_sum_count
@@ -225,7 +218,7 @@ impl TimeSeriesDataProcessor {
         value: f64,
         is_aggregate: bool,
     ) -> bool {
-        let cur_idx = self.time_diff.len() - 1;
+        let cur_idx = self.timestamps.len() - 1;
         let series = self
             .per_metric_series
             .entry(metric_name.to_string())
@@ -273,15 +266,15 @@ impl TimeSeriesDataProcessor {
             .prev_data_points
             .entry(metric_name.to_string())
             .or_default()
-            .insert(series_name.to_string(), (data_value, self.cur_time_diff))
+            .insert(series_name.to_string(), (data_value, self.cur_timestamp))
         {
-            Some((prev_value, prev_time_diff)) => {
-                if prev_value > data_value || self.cur_time_diff <= prev_time_diff {
+            Some((prev_value, prev_timestamp)) => {
+                if prev_value > data_value || self.cur_timestamp <= prev_timestamp {
                     // In case there are a lot of invalid data, we don't want to pollute the logs
                     // so only use debug here and warn the total number of decreases at the end.
                     debug!(
-                        "Invalid computation of accumulative data delta for {}.{}.{}: from ({}, {}s) to ({}, {}s)",
-                        self.data_name, metric_name, series_name, prev_value, prev_time_diff, data_value, self.cur_time_diff
+                        "Invalid computation of accumulative data delta for {}.{}.{}: from ({}, {}ms) to ({}, {}ms)",
+                        self.data_name, metric_name, series_name, prev_value, prev_timestamp, data_value, self.cur_timestamp
                     );
                     let error_counts = self
                         .decreasing_accumulative_data
@@ -290,7 +283,10 @@ impl TimeSeriesDataProcessor {
                     *error_counts += 1;
                     return None;
                 }
-                Some((data_value - prev_value) / (self.cur_time_diff - prev_time_diff) as f64)
+                Some(
+                    (data_value - prev_value)
+                        / ((self.cur_timestamp - prev_timestamp) as f64 / 1000.0),
+                )
             }
             None => Some(if self.ignore_first_accumulative_value {
                 0.0
@@ -316,7 +312,7 @@ impl TimeSeriesDataProcessor {
                 });
 
         // Remove all entries instead of setting every sum and count to 0, since there is no
-        // guarantee that all metrics still present at the next time_diff
+        // guarantee that all metrics still present at the next snapshot
         for (metric_name, (sum, count)) in std::mem::take(&mut self.per_metric_sum_count) {
             let aggregate_value = match self.aggregate_mode {
                 TimeSeriesDataAggregateMode::Average => {
@@ -336,7 +332,7 @@ impl TimeSeriesDataProcessor {
         }
     }
 
-    // Helper function to compute the value of all registered derived metrics at current time diff.
+    // Helper function to compute the value of all registered derived metrics at current snapshot.
     fn compute_derived_metric_values(&mut self) {
         // Hold all derived (metric_name, series_name, value) to avoid ownership problem.
         let mut derived_metric_series_values: Vec<(String, String, f64)> = Vec::new();
@@ -353,7 +349,7 @@ impl TimeSeriesDataProcessor {
                 };
 
                 for (series_name, series) in cur_metric_series {
-                    let Some(&value) = series.values.get(self.time_diff.len() - 1) else {
+                    let Some(&value) = series.values.get(self.timestamps.len() - 1) else {
                         continue;
                     };
                     per_series_expression_values
@@ -388,8 +384,8 @@ impl TimeSeriesDataProcessor {
         }
     }
 
-    /// Invoked before proceeding to the next time diff or before getting the processed data.
-    fn finalize_cur_time_diff(&mut self) {
+    /// Invoked before proceeding to the next snapshot or before getting the processed data.
+    fn finalize_cur_snapshot(&mut self) {
         self.compute_derived_metric_values();
         self.generate_aggregate_series_values();
     }
@@ -416,18 +412,18 @@ impl TimeSeriesDataProcessor {
         metric_name_order: Option<Vec<&str>>,
         sorted_by_average: bool,
     ) -> TimeSeriesData {
-        self.finalize_cur_time_diff();
+        self.finalize_cur_snapshot();
 
         // Log any unexpected decreases of accumulative data
         for (data_key, count) in self.decreasing_accumulative_data {
             warn!(
-                "{}.{}: skipped {} data points due to unexpected decrease of accumulative data or invalid time diff.",
+                "{}.{}: skipped {} data points due to unexpected decrease of accumulative data or a timestamp that did not increase.",
                 self.data_name, data_key, count
             );
         }
 
         let mut time_series_data = TimeSeriesData {
-            time_diff: self.time_diff,
+            timestamps: self.timestamps,
             ..Default::default()
         };
 
@@ -544,7 +540,7 @@ pub struct TimeSeriesDataEditor<'a> {
 struct SeriesCopyState<'a> {
     // The time-series data that series are copied from
     source: &'a TimeSeriesData,
-    // The index in the time_diff of every time of the source
+    // The index in the merged timestamps of every source timestamp
     source_time_indices: Vec<usize>,
     // How the aggregate series of the target metrics is computed, and its name
     aggregate_mode: TimeSeriesDataAggregateMode,
@@ -561,12 +557,13 @@ impl<'a> TimeSeriesDataEditor<'a> {
         }
     }
 
-    /// Starts copying series from the source. The time diff of the two time-series data are
-    /// merged, and the exisintg values are re-placed based on the merged time_diff. upon
-    /// copy finish, the aggregate series will be recomputed based on the aggregate mode.
+    /// Starts copying series from the source, collected every interval_ms like the target. In
+    /// order, every source timestamp is merged to the closest target timestamp after the last
+    /// one taken, if at most half the interval away, and otherwise it gets its own entry.
     pub fn start_series_copy(
         &mut self,
         source: &'a TimeSeriesData,
+        interval_ms: i64,
         aggregate_mode: TimeSeriesDataAggregateMode,
         aggregate_series_name: &'static str,
     ) {
@@ -575,37 +572,65 @@ impl<'a> TimeSeriesDataEditor<'a> {
             "finish_series_copy must be called before another start_series_copy"
         );
 
-        // Merge time diffs of the two time-series data.
-        let old_time_diff = std::mem::take(&mut self.time_series_data.time_diff);
-        let time_diff = &mut self.time_series_data.time_diff;
-        // The index in the merged time_diff of every old time and of every time of the source
-        let (mut old_time_indices, mut source_time_indices) = (Vec::new(), Vec::new());
-        let (mut i, mut j) = (0, 0);
-        while let Some(&time) = [old_time_diff.get(i), source.time_diff.get(j)]
-            .into_iter()
-            .flatten()
-            .min()
-        {
-            if old_time_diff.get(i) == Some(&time) {
-                old_time_indices.push(time_diff.len());
-                i += 1;
+        // The target index that every source timestamp is put on, if any.
+        let target_timestamps = std::mem::take(&mut self.time_series_data.timestamps);
+        let mut first_free = 0;
+        let paired_target_indices: Vec<Option<usize>> = source
+            .timestamps
+            .iter()
+            .map(|&timestamp| {
+                let free_timestamps = &target_timestamps[first_free..];
+                let above = free_timestamps.partition_point(|&t| t < timestamp);
+                let distance = [above.checked_sub(1), Some(above)]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|i| free_timestamps.get(i))
+                    .map(|&t| (t - timestamp).abs())
+                    .min()
+                    .filter(|&distance| distance <= interval_ms / 2)?;
+                // The earliest free target timestamp at that distance
+                let index =
+                    first_free + free_timestamps.partition_point(|&t| t < timestamp - distance);
+                first_free = index + 1;
+                Some(index)
+            })
+            .collect();
+
+        // Merge the target and the unpaired source timestamps, the target first when equal.
+        let timestamps = &mut self.time_series_data.timestamps;
+        let mut target_time_indices = Vec::with_capacity(target_timestamps.len());
+        let mut source_time_indices = vec![0; source.timestamps.len()];
+        let mut unpaired = (0..source.timestamps.len())
+            .filter(|&j| paired_target_indices[j].is_none())
+            .peekable();
+        for &target_timestamp in &target_timestamps {
+            while let Some(j) = unpaired.next_if(|&j| source.timestamps[j] < target_timestamp) {
+                source_time_indices[j] = timestamps.len();
+                timestamps.push(source.timestamps[j]);
             }
-            if source.time_diff.get(j) == Some(&time) {
-                source_time_indices.push(time_diff.len());
-                j += 1;
+            target_time_indices.push(timestamps.len());
+            timestamps.push(target_timestamp);
+        }
+        for j in unpaired {
+            source_time_indices[j] = timestamps.len();
+            timestamps.push(source.timestamps[j]);
+        }
+        // A paired source timestamp is at the index of its target
+        for (j, paired_target_index) in paired_target_indices.into_iter().enumerate() {
+            if let Some(i) = paired_target_index {
+                source_time_indices[j] = target_time_indices[i];
             }
-            time_diff.push(time);
         }
 
-        // Place the existing values based on the merged time diff.
-        let num_times = time_diff.len();
+        // Place the existing values based on the merged timestamps.
+        let num_times = timestamps.len();
         for series in self
             .time_series_data
             .metrics
             .values_mut()
             .flat_map(|metric| &mut metric.series)
         {
-            series.values = Self::place_values(&series.values, &old_time_indices, num_times);
+            series.values = Self::place_values(&series.values, &target_time_indices, num_times);
         }
 
         self.copy_state = Some(SeriesCopyState {
@@ -647,7 +672,7 @@ impl<'a> TimeSeriesDataEditor<'a> {
         let values = Self::place_values(
             &source_series.values,
             &copy_state.source_time_indices,
-            self.time_series_data.time_diff.len(),
+            self.time_series_data.timestamps.len(),
         );
 
         if !self
@@ -688,7 +713,7 @@ impl<'a> TimeSeriesDataEditor<'a> {
             .expect("start_series_copy must be called first");
 
         // Recompute the aggregate series.
-        let num_times = self.time_series_data.time_diff.len();
+        let num_times = self.time_series_data.timestamps.len();
         for metric_name in &copy_state.target_metric_names {
             let metric = self.time_series_data.metrics.get_mut(metric_name).unwrap();
             metric.series.retain(|series| !series.is_aggregate);
@@ -734,8 +759,8 @@ impl<'a> TimeSeriesDataEditor<'a> {
         }
     }
 
-    /// Places every value at its index in a time_diff of length num_times. NaN is used
-    /// if a value doesn't exist at a time.
+    /// Places every value at its index in timestamps of length num_times. NaN is used
+    /// if a value doesn't exist at a timestamp.
     fn place_values(values: &[f64], indices: &[usize], num_times: usize) -> Vec<f64> {
         let mut placed_values = vec![f64::NAN; num_times];
         for (&index, &value) in indices.iter().zip(values) {
@@ -748,11 +773,10 @@ impl<'a> TimeSeriesDataEditor<'a> {
 /// The aggregate series of every metric is auto-generated as the average of all series values
 /// at a timestamp.
 macro_rules! time_series_data_processor_with_average_aggregate {
-    ($time_zero:expr) => {{
+    () => {{
         crate::data::common::time_series_data_processor::TimeSeriesDataProcessor::new(
             crate::get_data_name_from_type::<Self>(),
             crate::data::common::time_series_data_processor::TimeSeriesDataAggregateMode::Average,
-            $time_zero,
         )
     }};
 }
@@ -760,11 +784,10 @@ macro_rules! time_series_data_processor_with_average_aggregate {
 /// The aggregate series of every metric is auto-generated as the sum of all series values
 /// at a timestamp.
 macro_rules! time_series_data_processor_with_sum_aggregate {
-    ($time_zero:expr) => {{
+    () => {{
         crate::data::common::time_series_data_processor::TimeSeriesDataProcessor::new(
             crate::get_data_name_from_type::<Self>(),
             crate::data::common::time_series_data_processor::TimeSeriesDataAggregateMode::Sum,
-            $time_zero,
         )
     }};
 }
@@ -774,22 +797,20 @@ macro_rules! time_series_data_processor_with_sum_aggregate {
 /// a series is the sum of other series. For example, diskstats metrics include the root
 /// partition as well as all the subpartitions it contains.
 macro_rules! time_series_data_processor_with_max_series_aggregate {
-    ($time_zero:expr) => {{
+    () => {{
         crate::data::common::time_series_data_processor::TimeSeriesDataProcessor::new(
             crate::get_data_name_from_type::<Self>(),
             crate::data::common::time_series_data_processor::TimeSeriesDataAggregateMode::MaxSeries,
-            $time_zero,
         )
     }};
 }
 
 /// The aggregate series needs to be manually added by calling add_aggregate_data.
 macro_rules! time_series_data_processor_with_custom_aggregate {
-    ($time_zero:expr) => {{
+    () => {{
         crate::data::common::time_series_data_processor::TimeSeriesDataProcessor::new(
             crate::get_data_name_from_type::<Self>(),
             crate::data::common::time_series_data_processor::TimeSeriesDataAggregateMode::Custom,
-            $time_zero,
         )
     }};
 }
@@ -814,7 +835,7 @@ mod tests {
     }
 
     fn make_processor(mode: TimeSeriesDataAggregateMode) -> TimeSeriesDataProcessor {
-        TimeSeriesDataProcessor::new(TEST_DATA, mode, None)
+        TimeSeriesDataProcessor::new(TEST_DATA, mode)
     }
 
     fn data_series<'a>(ts: &'a TimeSeriesData, metric: &str) -> Vec<&'a Series> {
@@ -828,11 +849,18 @@ mod tests {
         ts.metrics[metric].series.iter().find(|s| s.is_aggregate)
     }
 
-    /// The (time, value) pairs of a series, without the times it has no value at.
-    fn points(ts: &TimeSeriesData, series: &Series) -> Vec<(u64, f64)> {
-        ts.time_diff
+    /// The timestamps in whole seconds since the first one.
+    fn seconds(ts: &TimeSeriesData) -> Vec<i64> {
+        ts.timestamps
             .iter()
-            .copied()
+            .map(|t| (t - ts.timestamps[0]) / 1000)
+            .collect()
+    }
+
+    /// The (seconds, value) pairs of a series, without the times it has no value at.
+    fn points(ts: &TimeSeriesData, series: &Series) -> Vec<(i64, f64)> {
+        seconds(ts)
+            .into_iter()
             .zip(series.values.iter().copied())
             .filter(|(_, value)| !value.is_nan())
             .collect()
@@ -861,7 +889,7 @@ mod tests {
         let s = data_series(&ts, "cpu");
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].values, vec![0.0, 10.0, 20.0, 0.0]);
-        assert_eq!(ts.time_diff, vec![0, 1, 2, 3]);
+        assert_eq!(seconds(&ts), vec![0, 1, 2, 3]);
     }
 
     #[test]
@@ -1280,7 +1308,7 @@ mod tests {
     // =======================================================================
 
     #[test]
-    fn test_time_diff_computed_from_first_sample() {
+    fn test_timestamps_of_samples() {
         let times = make_times(4, 5);
         let mut p = make_processor(TimeSeriesDataAggregateMode::Average);
 
@@ -1290,7 +1318,7 @@ mod tests {
         }
 
         let ts = p.get_time_series_data();
-        assert_eq!(ts.time_diff, vec![0, 5, 10, 15]);
+        assert_eq!(seconds(&ts), vec![0, 5, 10, 15]);
     }
 
     // =======================================================================
@@ -1636,8 +1664,24 @@ mod tests {
     }
 
     #[test]
-    fn test_get_delta_same_time_diff_returns_none() {
-        // A second value at the same time_diff cannot produce a rate (no time elapsed).
+    fn test_get_delta_over_a_fraction_of_a_second() {
+        // 150 over 1.5 s
+        let base = Utc::now();
+        let mut p = make_processor(TimeSeriesDataAggregateMode::Average);
+        p.proceed_to_time(TimeEnum::DateTime(base));
+        p.get_delta_and_set_previous_value("m", "s", 100.0);
+        p.proceed_to_time(TimeEnum::DateTime(
+            base + chrono::Duration::milliseconds(1500),
+        ));
+        assert_eq!(
+            p.get_delta_and_set_previous_value("m", "s", 250.0),
+            Some(100.0)
+        );
+    }
+
+    #[test]
+    fn test_get_delta_same_timestamp_returns_none() {
+        // A second value at the same timestamp cannot produce a rate (no time elapsed).
         let times = make_times(1, 1);
         let mut p = make_processor(TimeSeriesDataAggregateMode::Average);
         p.proceed_to_time(times[0]);
@@ -1737,7 +1781,7 @@ mod tests {
         assert_eq!(s.len(), 2);
         assert_eq!(s[0].series_name.as_str(), "node0");
         assert_eq!(s[0].values, vec![25.0, 50.0]);
-        assert_eq!(ts.time_diff, vec![0, 1]);
+        assert_eq!(seconds(&ts), vec![0, 1]);
         assert_eq!(s[1].series_name.as_str(), "node1");
         assert_eq!(s[1].values, vec![15.0, 50.0]);
 
@@ -1762,7 +1806,7 @@ mod tests {
         p.add_data_point("b", "s2", 0.0);
 
         p.proceed_to_time(times[1]);
-        // "b" has no value for "s1" at this time_diff, and the previous one must not be reused
+        // "b" has no value for "s1" at this snapshot, and the previous one must not be reused
         p.add_data_point("a", "s1", 20.0);
         p.add_data_point("a", "s2", 10.0);
         p.add_data_point("b", "s2", 5.0);
@@ -1800,7 +1844,7 @@ mod tests {
     #[test]
     fn test_copy_series() {
         let mut target = TimeSeriesData {
-            time_diff: vec![0, 2],
+            timestamps: vec![0, 2000],
             sorted_metric_names: vec!["m".to_string()],
             ..Default::default()
         };
@@ -1810,9 +1854,9 @@ mod tests {
             ..Series::new("a".to_string())
         });
         target.metrics.insert("m".to_string(), metric);
-        // The source has two times in the same second
+        // Only the first source timestamp at 2000 ms is put on the target one
         let mut source = TimeSeriesData {
-            time_diff: vec![1, 2, 2],
+            timestamps: vec![1000, 2000, 2000],
             ..Default::default()
         };
         let mut metric = TimeSeriesMetric::new("source".to_string());
@@ -1823,12 +1867,12 @@ mod tests {
         source.metrics.insert("source".to_string(), metric);
 
         let mut editor = TimeSeriesDataEditor::new(&mut target);
-        editor.start_series_copy(&source, TimeSeriesDataAggregateMode::Sum, "total");
+        editor.start_series_copy(&source, 1000, TimeSeriesDataAggregateMode::Sum, "total");
         editor.copy_series("source", "1_b", "m", "b");
         editor.copy_series("source", "1_b", "new", "b");
         editor.finish_series_copy();
 
-        assert_eq!(target.time_diff, vec![0, 1, 2, 2]);
+        assert_eq!(target.timestamps, vec![0, 1000, 2000, 2000]);
         assert_eq!(target.sorted_metric_names, vec!["new", "m"]);
         let m = &target.metrics["m"];
         let names: Vec<&str> = m.series.iter().map(|s| s.series_name.as_str()).collect();
@@ -1849,5 +1893,75 @@ mod tests {
             .map(|s| s.series_name.as_str())
             .collect();
         assert_eq!(names, vec!["total", "b"]);
+    }
+
+    /// Copies a series at the source timestamps, with the values 1, 2, ..., into a target at the
+    /// target timestamps, at a 1 s interval. Returns the merged timestamps with the copied values.
+    fn copy_at(
+        target_timestamps: Vec<i64>,
+        source_timestamps: Vec<i64>,
+    ) -> Vec<(i64, Option<f64>)> {
+        let mut target = TimeSeriesData {
+            timestamps: target_timestamps,
+            ..Default::default()
+        };
+        let mut metric = TimeSeriesMetric::new("m".to_string());
+        metric.series.push(Series {
+            values: (1..=source_timestamps.len()).map(|i| i as f64).collect(),
+            ..Series::new("s".to_string())
+        });
+        let mut source = TimeSeriesData {
+            timestamps: source_timestamps,
+            ..Default::default()
+        };
+        source.metrics.insert("m".to_string(), metric);
+
+        let mut editor = TimeSeriesDataEditor::new(&mut target);
+        editor.start_series_copy(&source, 1000, TimeSeriesDataAggregateMode::Sum, "total");
+        editor.copy_series("m", "s", "m", "s");
+        editor.finish_series_copy();
+
+        let copied = &target.metrics["m"].series[1];
+        target
+            .timestamps
+            .iter()
+            .copied()
+            .zip(
+                copied
+                    .values
+                    .iter()
+                    .map(|value| (!value.is_nan()).then_some(*value)),
+            )
+            .collect()
+    }
+
+    #[test]
+    fn test_copy_series_pairs_timestamps() {
+        // At most half of the 1 s interval away
+        assert_eq!(copy_at(vec![1000], vec![500]), vec![(1000, Some(1.0))]);
+        assert_eq!(
+            copy_at(vec![1000], vec![499]),
+            vec![(499, Some(1.0)), (1000, None)]
+        );
+        // Exactly between two target timestamps: the earlier one
+        assert_eq!(
+            copy_at(vec![0, 1000], vec![500]),
+            vec![(0, Some(1.0)), (1000, None)]
+        );
+        // Both source timestamps are closest to 1300 ms: the second is put on the next target
+        // timestamp if close enough, or else gets its own entry
+        assert_eq!(
+            copy_at(vec![0, 1300, 1850], vec![1000, 1550]),
+            vec![(0, None), (1300, Some(1.0)), (1850, Some(2.0))]
+        );
+        assert_eq!(
+            copy_at(vec![0, 1300, 2100], vec![1000, 1550]),
+            vec![
+                (0, None),
+                (1300, Some(1.0)),
+                (1550, Some(2.0)),
+                (2100, None)
+            ]
+        );
     }
 }

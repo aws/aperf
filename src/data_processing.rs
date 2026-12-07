@@ -24,9 +24,10 @@ pub struct ReportParams {
     pub tmp_dir: PathBuf,
     pub run_data_dir: PathBuf,
     pub report_dir: PathBuf,
-    /// Wall-clock start of `collect_data_serial`. Used to anchor time_diff=0 in
-    /// time-series data to the actual collection start rather than the first sample time.
+    /// Wall-clock start of `collect_data_serial`, which APerf stats are spread into seconds from.
     pub collection_start: Option<TimeEnum>,
+    /// The collection interval in seconds, 1 if the run has no metadata.
+    pub interval: u64,
     /// Whether the collection of PMU counters is "grouped" or "ungrouped". An empty \
     /// string means a legacy run before PMU config revamp.
     pub pmu_counter_mode: String,
@@ -47,6 +48,7 @@ impl ReportParams {
             tmp_dir: PathBuf::new(),
             report_dir: PathBuf::new(),
             collection_start: None,
+            interval: 1,
             pmu_counter_mode: String::new(),
             aperf_process_pids: Vec::new(),
             page_size: 0,
@@ -159,8 +161,8 @@ fn copy_aperf_process_metrics_to_aperf_stats(
     };
 
     for (run_name, cur_run_data) in &processes_data_processor.processed_data.runs {
-        let aperf_process_pids = match per_run_report_params.get(run_name) {
-            Some(report_params) => &report_params.aperf_process_pids,
+        let report_params = match per_run_report_params.get(run_name) {
+            Some(report_params) => report_params,
             None => continue,
         };
 
@@ -195,7 +197,7 @@ fn copy_aperf_process_metrics_to_aperf_stats(
 
             // For every processes metric, locate all series for APerf processes.
             if let Some(metric) = cur_run_processes_data.metrics.get(metric_name) {
-                for aperf_process_pid in aperf_process_pids {
+                for aperf_process_pid in &report_params.aperf_process_pids {
                     if let Some(series) = metric
                         .series
                         .iter()
@@ -218,6 +220,7 @@ fn copy_aperf_process_metrics_to_aperf_stats(
         let mut editor = TimeSeriesDataEditor::new(cur_run_aperf_stats_data);
         editor.start_series_copy(
             cur_run_processes_data,
+            report_params.interval as i64 * 1000,
             TimeSeriesDataAggregateMode::Sum,
             "total",
         );
@@ -493,7 +496,7 @@ mod tests {
             ts.sorted_metric_names.push(metric.metric_name.clone());
             ts.metrics.insert(metric.metric_name.clone(), metric);
         }
-        // One time per value of the longest series
+        // One second per value of the longest series
         let num_times = ts
             .metrics
             .values()
@@ -501,7 +504,7 @@ mod tests {
             .map(|series| series.values.len())
             .max()
             .unwrap_or(0);
-        ts.time_diff = (0..num_times as u64).collect();
+        ts.timestamps = (0..num_times as i64).map(|i| i * 1000).collect();
         ts
     }
 
@@ -656,8 +659,8 @@ mod tests {
         let total = &copied.series[0];
         assert_eq!(total.series_name, "total");
         assert!(total.is_aggregate);
-        // The total is the sum of the two copied series ([0,1,2] each) at every time_diff.
-        assert_eq!(ts.time_diff, vec![0, 1, 2]);
+        // The total is the sum of the two copied series ([0,1,2] each) at every timestamp.
+        assert_eq!(ts.timestamps, vec![0, 1000, 2000]);
         assert_eq!(total.values, vec![0.0, 2.0, 4.0]);
         for series in &copied.series[1..] {
             assert!(!series.is_aggregate);
@@ -710,5 +713,79 @@ mod tests {
             aperf_stats_result(&data_processors).sorted_metric_names,
             vec!["aperf"]
         );
+    }
+
+    /// The processors of make_aperf_metric_processors, but with processes and APerf stats at
+    /// different timestamps, unlike the tests above where they share them.
+    fn make_aperf_metric_processors_at(
+        processes_timestamps: Vec<i64>,
+        aperf_values: &[f64],
+        aperf_stats_timestamps: Vec<i64>,
+    ) -> HashMap<String, DataProcessor> {
+        let aperf_series = format!("{APERF_PID}_aperf");
+        let mut data_processors = make_aperf_metric_processors(&[&aperf_series]);
+        let collect_values = vec![1.0; aperf_stats_timestamps.len()];
+        for (data_name, timestamps, metric) in [
+            (
+                get_data_name_from_type::<Processes>(),
+                processes_timestamps,
+                make_metric("user_space_time", &[(aperf_series.as_str(), aperf_values)]),
+            ),
+            (
+                get_data_name_from_type::<AperfStats>(),
+                aperf_stats_timestamps,
+                make_metric("aperf", &[("collect", &collect_values)]),
+            ),
+        ] {
+            let mut ts = make_time_series_data(vec![metric]);
+            ts.timestamps = timestamps;
+            data_processors
+                .get_mut(data_name)
+                .unwrap()
+                .processed_data
+                .runs
+                .insert("run1".to_string(), AperfData::TimeSeries(ts));
+        }
+        data_processors
+    }
+
+    #[test]
+    fn test_copy_aperf_process_metrics_takes_one_sample_per_snapshot() {
+        // Processes and APerf stats at different timestamps: the last processes sample (1000 ms) and
+        // the extra one at the end (1550 ms) are both closest to the APerf stats snapshot at 1300 ms,
+        // so the extra one takes the next snapshot.
+        let mut data_processors =
+            make_aperf_metric_processors_at(vec![1000, 1550], &[5.0, 7.0], vec![0, 1300, 1850]);
+
+        copy_aperf_process_metrics_to_aperf_stats(
+            &mut data_processors,
+            &params_with_pids(vec![APERF_PID]),
+        );
+
+        let ts = aperf_stats_result(&data_processors);
+        assert_eq!(ts.timestamps, vec![0, 1300, 1850]);
+        let aperf = ts.metrics["process_user_space_time"]
+            .series
+            .iter()
+            .find(|series| series.series_name == "aperf")
+            .unwrap();
+        assert!(aperf.values[0].is_nan());
+        assert_eq!(aperf.values[1..], [5.0, 7.0]);
+    }
+
+    #[test]
+    fn test_copy_aperf_process_metrics_pairs_within_half_an_interval() {
+        // Processes and APerf stats at different timestamps: a processes sample 600 ms from an APerf
+        // stats snapshot is put on it at a 2 s interval, but not at 1 s
+        for (interval, timestamps) in [(1, vec![0, 1000, 1600]), (2, vec![0, 1000])] {
+            let mut data_processors =
+                make_aperf_metric_processors_at(vec![1600], &[5.0], vec![0, 1000]);
+            let mut params = params_with_pids(vec![APERF_PID]);
+            params.get_mut("run1").unwrap().interval = interval;
+
+            copy_aperf_process_metrics_to_aperf_stats(&mut data_processors, &params);
+
+            assert_eq!(aperf_stats_result(&data_processors).timestamps, timestamps);
+        }
     }
 }

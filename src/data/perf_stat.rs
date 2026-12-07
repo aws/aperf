@@ -1337,8 +1337,7 @@ impl ProcessData for PerfStat {
         report_params: &ReportParams,
         raw_data: Vec<Data>,
     ) -> Result<AperfData> {
-        let mut time_series_data_processor =
-            time_series_data_processor_with_custom_aggregate!(report_params.collection_start);
+        let mut time_series_data_processor = time_series_data_processor_with_custom_aggregate!();
 
         if report_params.pmu_counter_mode.is_empty() {
             return process_legacy_raw_pmu_stat_data(time_series_data_processor, &raw_data);

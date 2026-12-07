@@ -30,6 +30,8 @@ interface ReportState {
   setUpdateFilteringText: (newUpdateFilteringText: (text: string) => void) => void;
   combineGraphs: boolean;
   setCombineGraphs: (newCombineGraphs: boolean) => void;
+  showUtcTime: boolean;
+  setShowUtcTime: (newShowUtcTime: boolean) => void;
   cpuIdsPerRun: CpuIdsPerRun;
   setCpuIdsPerRun: (newCpuIdsPerRun: CpuIdsPerRun) => void;
   selectedCpusPerRun: SelectedCpusPerRun;
@@ -70,6 +72,7 @@ export default function (props: { children: ReactNode }) {
   // to be distinguished from the function argument supported by the React useState and setState function
   const [updateFilteringText, setUpdateFilteringText] = React.useState<(text: string) => void>(() => () => {});
   const [combineGraphs, setCombineGraphs] = React.useState(false);
+  const [showUtcTime, setShowUtcTime] = React.useState(false);
   const [cpuIdsPerRun, setCpuIdsPerRun] = React.useState<CpuIdsPerRun>({});
   const [selectedCpusPerRun, setSelectedCpusPerRun] = React.useState<SelectedCpusPerRun>({});
   const [darkMode, setDarkMode] = React.useState(() => {
@@ -129,6 +132,8 @@ export default function (props: { children: ReactNode }) {
     setUpdateFilteringText,
     combineGraphs,
     setCombineGraphs,
+    showUtcTime,
+    setShowUtcTime,
     cpuIdsPerRun,
     setCpuIdsPerRun,
     selectedCpusPerRun,

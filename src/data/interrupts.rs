@@ -170,11 +170,10 @@ fn sum_interrupts_by_metric_name(interrupts: Vec<Interrupt>) -> Vec<Interrupt> {
 impl ProcessData for InterruptData {
     fn process_raw_data(
         &mut self,
-        report_params: &ReportParams,
+        _report_params: &ReportParams,
         raw_data: Vec<Data>,
     ) -> Result<AperfData> {
-        let mut time_series_data_processor =
-            time_series_data_processor_with_average_aggregate!(report_params.collection_start);
+        let mut time_series_data_processor = time_series_data_processor_with_average_aggregate!();
         // Every interrupt has a series for every CPU, but most interrupts only fire on a few CPUs
         time_series_data_processor.drop_all_zero_series();
 
