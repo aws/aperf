@@ -889,6 +889,44 @@ fn test_report_with_time_range_from_greater_than_to() {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn test_report_with_time_range_from_greater_than_to_in_separate_options() {
+    run_test(|work_dir, tmp_dir| {
+        let run_name = String::from("test_run_1");
+        let run_path = get_test_data_path(format!("{}.tar.gz", run_name));
+
+        let report_dir_path = work_dir.join("bad_time_range_inverted_report");
+        // FROM and TO are checked together, also when given by separate options
+        let rep = Report {
+            run: vec![run_path.into_os_string().into_string().unwrap()],
+            name: Some(
+                report_dir_path
+                    .clone()
+                    .into_os_string()
+                    .into_string()
+                    .unwrap(),
+            ),
+            time_range: vec![
+                (String::new(), Some(60), None),
+                (run_name.clone(), None, Some(10)),
+            ],
+        };
+        let error = report(&rep, &tmp_dir).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("from_time 60 is larger than to_time 10 for run test_run_1"),
+            "got: {}",
+            error
+        );
+        // Report should not have been created
+        assert!(!report_dir_path.exists());
+
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn record_with_name(
     run_name: String,
     work_dir: &Path,

@@ -183,11 +183,10 @@ impl Vmstat {
 impl ProcessData for Vmstat {
     fn process_raw_data(
         &mut self,
-        report_params: &ReportParams,
+        _report_params: &ReportParams,
         raw_data: Vec<Data>,
     ) -> Result<AperfData> {
-        let mut time_series_data_processor =
-            time_series_data_processor_with_custom_aggregate!(report_params.collection_start);
+        let mut time_series_data_processor = time_series_data_processor_with_custom_aggregate!();
 
         time_series_data_processor.register_derived_metric("pgminorfault", "pgfault - pgmajfault");
         time_series_data_processor

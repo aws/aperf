@@ -106,6 +106,7 @@ impl RunsInfo {
                 }
                 report_params.page_size = meta_data.page_size;
                 report_params.perf_event_mux_interval_ms = meta_data.perf_event_mux_interval_ms;
+                report_params.interval = meta_data.interval;
                 if let Some(collection_start) = meta_data.collection_start {
                     report_params.collection_start = Some(collection_start);
                     self.per_run_start_time
@@ -172,23 +173,6 @@ impl RunsInfo {
                 vec![run_name.clone()]
             };
 
-            if let (Some(from_time), Some(to_time)) = (from_time, to_time) {
-                // Quickly fail if the two bounds are of the same sign and FROM > TO
-                if (*from_time ^ *to_time) >= 0 && *from_time > *to_time {
-                    return Err(PDError::InvalidRunTimeRangeOption(format!(
-                        "The specified from_time {} is larger than to_time {} for run {}.",
-                        from_time,
-                        to_time,
-                        if run_name.is_empty() {
-                            "all runs"
-                        } else {
-                            run_name
-                        }
-                    ))
-                    .into());
-                }
-            }
-
             for target_run in &target_runs {
                 if let Some(from_time) = from_time {
                     if self.per_run_from_time.contains_key(target_run) {
@@ -210,6 +194,22 @@ impl RunsInfo {
                         .into());
                     }
                     self.per_run_to_time.insert(target_run.clone(), *to_time);
+                }
+            }
+        }
+
+        // Quickly fail if a run's two bounds are of the same sign and FROM > TO
+        for run_name in &self.run_names {
+            if let (Some(&from_time), Some(&to_time)) = (
+                self.per_run_from_time.get(run_name),
+                self.per_run_to_time.get(run_name),
+            ) {
+                if (from_time ^ to_time) >= 0 && from_time > to_time {
+                    return Err(PDError::InvalidRunTimeRangeOption(format!(
+                        "The specified from_time {} is larger than to_time {} for run {}.",
+                        from_time, to_time, run_name
+                    ))
+                    .into());
                 }
             }
         }

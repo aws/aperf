@@ -23,8 +23,15 @@ const NON_ZERO_METRIC_NAMES_CACHE = new Map<DataType, string[]>();
  * all APerf runs
  */
 export default function (props: DataPageProps) {
-  const { numMetricGraphsPerPage, combineGraphs, searchKey, setCombineGraphs, setUpdateFilteringText } =
-    useReportState();
+  const {
+    numMetricGraphsPerPage,
+    combineGraphs,
+    searchKey,
+    setCombineGraphs,
+    showUtcTime,
+    setShowUtcTime,
+    setUpdateFilteringText,
+  } = useReportState();
 
   const [hideAllZeroMetrics, setHideAllZeroMetrics] = React.useState(true);
 
@@ -123,6 +130,13 @@ export default function (props: DataPageProps) {
               <ShowFindingsPanelButton />
               <Toggle checked={combineGraphs} onChange={({ detail }) => setCombineGraphs(detail.checked)}>
                 {"Combine run graphs"}
+              </Toggle>
+              <Toggle
+                checked={showUtcTime && !combineGraphs}
+                disabled={combineGraphs}
+                onChange={({ detail }) => setShowUtcTime(detail.checked)}
+              >
+                {"Show UTC time"}
               </Toggle>
               <Toggle checked={hideAllZeroMetrics} onChange={({ detail }) => setHideAllZeroMetrics(detail.checked)}>
                 {"Hide all-zero metrics"}

@@ -7,9 +7,17 @@ mod aperf_stats_tests {
     use aperf::data::{ProcessData, TimeEnum};
     use aperf::data_processing::ReportParams;
     use aperf::{data_file_path, get_data_name_from_type};
-    use chrono::Utc;
+    use chrono::{DateTime, Utc};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+
+    /// The timestamps in whole seconds since the first one.
+    fn seconds(timestamps: &[i64]) -> Vec<i64> {
+        timestamps
+            .iter()
+            .map(|t| (t - timestamps[0]) / 1000)
+            .collect()
+    }
 
     // The processor reads the aperf_stats file from `run_data_dir`, so point `run_data_dir` at
     // the directory containing the temp file written by the writer helpers. Non-empty
@@ -25,6 +33,7 @@ mod aperf_stats_tests {
             report_dir: PathBuf::new(),
             run_name: String::new(),
             collection_start: None,
+            interval: 1,
             pmu_counter_mode: String::new(),
             aperf_process_pids: vec![4242],
             page_size: 0,
@@ -80,7 +89,8 @@ mod aperf_stats_tests {
     /// Record the given subprocess usages through the collector, each described as
     /// (name, start_seconds, end_seconds, user_time, kernel_time, max_rss_bytes) relative to the
     /// collection start, then process them once and return every metric's series as
-    /// Map<metric, Map<series, Vec<(second, value)>>>. All the usages land in the same stats, as
+    /// Map<metric, Map<series, Vec<(second, value)>>>, with the timestamps rounded to the second
+    /// since the collection start. All the usages land in the same stats, as
     /// happens when a subprocess blocks the collector, so the report has to rebuild the seconds
     /// they spanned from the timestamps they carry.
     #[cfg(target_os = "linux")]
@@ -109,6 +119,7 @@ mod aperf_stats_tests {
 
         let time_series_data =
             process_run_dir(temp_dir.path(), TimeEnum::DateTime(collection_start));
+        let start_ms = collection_start.timestamp_millis();
         time_series_data
             .metrics
             .iter()
@@ -121,9 +132,9 @@ mod aperf_stats_tests {
                         (
                             series.series_name.clone(),
                             time_series_data
-                                .time_diff
+                                .timestamps
                                 .iter()
-                                .copied()
+                                .map(|t| ((t - start_ms) as f64 / 1000.0).round() as u64)
                                 .zip(series.values.iter().copied())
                                 .filter(|(_, value)| !value.is_nan())
                                 .collect(),
@@ -280,7 +291,7 @@ mod aperf_stats_tests {
                 .find(|s| s.series_name == "cpu_utilization")
                 .expect("cpu_utilization series should exist");
             assert_eq!(cpu_series.values, vec![1000.0, 1100.0, 1200.0]);
-            assert_eq!(time_series_data.time_diff, vec![0, 1, 2]);
+            assert_eq!(seconds(&time_series_data.timestamps), vec![0, 1, 2]);
             let total_series = collect_metric
                 .series
                 .iter()
@@ -380,7 +391,7 @@ mod aperf_stats_tests {
             let aperf_metric = &time_series_data.metrics["aperf"];
             assert_eq!(aperf_metric.series.len(), 1);
             assert_eq!(aperf_metric.series[0].values, vec![1000.0, 1100.0, 1200.0]);
-            assert_eq!(time_series_data.time_diff, vec![0, 1, 2]);
+            assert_eq!(seconds(&time_series_data.timestamps), vec![0, 1, 2]);
         } else {
             panic!("Expected TimeSeries data");
         }
@@ -462,7 +473,7 @@ mod aperf_stats_tests {
                 .find(|s| s.series_name == "collect")
                 .expect("collect series should exist");
             assert_eq!(collect_series.values, vec![1000.0, 1100.0, 1200.0]);
-            assert_eq!(time_series_data.time_diff, vec![0, 1, 2]);
+            assert_eq!(seconds(&time_series_data.timestamps), vec![0, 1, 2]);
             // The legacy "print" stat is renamed to "write".
             assert!(cpu_metric.series.iter().any(|s| s.series_name == "write"));
             assert!(!cpu_metric.series.iter().any(|s| s.series_name == "print"));
@@ -661,35 +672,35 @@ mod aperf_stats_tests {
         time_series_data
     }
 
+    /// The (milliseconds since the collection start, value) pairs of a series.
     fn series_points(
         time_series_data: &TimeSeriesData,
+        collection_start: DateTime<Utc>,
         metric: &str,
         series_name: &str,
-    ) -> Vec<(u64, f64)> {
+    ) -> Vec<(i64, f64)> {
         let series = time_series_data.metrics[metric]
             .series
             .iter()
             .find(|series| series.series_name == series_name)
             .unwrap_or_else(|| panic!("{metric}/{series_name} should exist"));
         time_series_data
-            .time_diff
+            .timestamps
             .iter()
-            .copied()
+            .map(|t| t - collection_start.timestamp_millis())
             .zip(series.values.iter().copied())
             .filter(|(_, value)| !value.is_nan())
             .collect()
     }
 
     #[test]
-    fn test_stats_recorded_before_the_collection_started_land_at_second_zero() {
-        // Preparing the collectors is timed and recorded before the collection start is stamped, so
-        // those stats have no second of their own. They must be anchored at second 0 rather than
-        // dropped, and subtracting the collection start from them must not underflow.
+    fn test_stats_recorded_before_the_collection_started_keep_their_time() {
+        // Stats from before the collection start keep their time when usages are spread
         let temp_dir = tempfile::tempdir().unwrap();
         let collection_start = Utc::now();
         append_stats_at(
             temp_dir.path(),
-            TimeEnum::DateTime(collection_start - chrono::Duration::milliseconds(1500)),
+            TimeEnum::DateTime(collection_start - chrono::Duration::milliseconds(300)),
             "prepare",
             "perf_stat",
             42.0,
@@ -701,25 +712,49 @@ mod aperf_stats_tests {
             "perf_stat",
             7.0,
         );
+        // Sub-process usages are only recorded on Linux
+        #[cfg(target_os = "linux")]
+        {
+            let mut aperf_stats_collector = AperfStatsCollector::new();
+            aperf_stats_collector.initialize(temp_dir.path().to_path_buf());
+            aperf_stats_collector.add_sub_process_usage(
+                "probe",
+                TimeEnum::DateTime(collection_start),
+                TimeEnum::DateTime(collection_start + chrono::Duration::seconds(1)),
+                sub_process_rusage(1.0, 0.0, 0.0),
+            );
+            aperf_stats_collector.flush().unwrap();
+        }
 
         let time_series_data =
             process_run_dir(temp_dir.path(), TimeEnum::DateTime(collection_start));
         assert_eq!(
-            series_points(&time_series_data, "prepare", "perf_stat"),
-            vec![(0, 42.0)]
+            series_points(&time_series_data, collection_start, "prepare", "perf_stat"),
+            vec![(-300, 42.0)]
         );
         assert_eq!(
-            series_points(&time_series_data, "collect", "perf_stat"),
-            vec![(1, 7.0)]
+            series_points(&time_series_data, collection_start, "collect", "perf_stat"),
+            vec![(1000, 7.0)]
+        );
+        // The usage ran in second 1
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            series_points(
+                &time_series_data,
+                collection_start,
+                "process_user_space_time",
+                "probe"
+            ),
+            vec![(1000, 1.0)]
         );
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_usage_lands_on_the_second_the_processor_gives_the_stats_it_joins() {
+    fn test_usage_does_not_join_the_stats_of_another_second() {
         // Stats are recorded at whatever moment a stat is added, so their time carries a fraction of
-        // a second. Locating the stats for a second has to round that fraction the same way the
-        // processor does, or the usage written into those stats surfaces at a different second.
+        // a second. Locating the stats for a second has to round that fraction, or the usage of a
+        // second is written into the stats of another one.
         let temp_dir = tempfile::tempdir().unwrap();
         let collection_start = Utc::now();
         let at = |millis: i64| {
@@ -738,18 +773,23 @@ mod aperf_stats_tests {
         aperf_stats_collector.flush().unwrap();
 
         // These stats round up to second 11. Truncating instead would locate them at second 10 and
-        // so hand them the usage, which the processor would then surface a second late.
+        // so hand them the usage, which would then surface at 10.6 s.
         append_stats_at(temp_dir.path(), at(10_600), "collect", "perf_stat", 5.0);
 
         let time_series_data =
             process_run_dir(temp_dir.path(), TimeEnum::DateTime(collection_start));
         assert_eq!(
-            series_points(&time_series_data, "collect", "perf_stat"),
-            vec![(11, 5.0)]
+            series_points(&time_series_data, collection_start, "collect", "perf_stat"),
+            vec![(10_600, 5.0)]
         );
         assert_eq!(
-            series_points(&time_series_data, "process_user_space_time", "probe"),
-            vec![(10, 1.0)],
+            series_points(
+                &time_series_data,
+                collection_start,
+                "process_user_space_time",
+                "probe"
+            ),
+            vec![(10_000, 1.0)],
             "the usage ran in second 10 and should surface there"
         );
     }

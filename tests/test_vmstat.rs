@@ -262,8 +262,13 @@ mod vmstat_tests {
                 );
 
                 // Verify time progression
-                for (i, &time_diff) in time_series_data.time_diff.iter().enumerate() {
-                    assert_eq!(time_diff, i as u64, "Time diff mismatch at sample {}", i);
+                for (i, &timestamp) in time_series_data.timestamps.iter().enumerate() {
+                    assert_eq!(
+                        timestamp - time_series_data.timestamps[0],
+                        i as i64 * 1000,
+                        "Timestamp mismatch at sample {}",
+                        i
+                    );
                 }
 
                 // Verify each value against expected data

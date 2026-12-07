@@ -40,7 +40,7 @@ impl TimeSeriesDataBuilder {
     }
 }
 
-/// Represent a snapshot of time-series data parsed from one piece of raw data at a time_diff.
+/// Represent a snapshot of time-series data parsed from one piece of raw data.
 /// The format is Map<metric name, Map<component (which usually are the series name), metric value>>.
 pub type TimeSeriesDataSnapshot = HashMap<String, HashMap<String, f64>>;
 

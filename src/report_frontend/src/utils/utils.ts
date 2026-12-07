@@ -1,6 +1,6 @@
 import React from "react";
 import { ALL_DATA_TYPES, DataType, TimeSeriesData, FindingType } from "../definitions/types";
-import { CPU_DATA_TYPES, PROCESSED_DATA } from "../definitions/data-config";
+import { CPU_DATA_TYPES, PROCESSED_DATA, RUN_INFO } from "../definitions/data-config";
 import { IconProps } from "@cloudscape-design/components/icon/interfaces";
 import { DATA_DESCRIPTIONS } from "../definitions/data-descriptions";
 import { DECODED_VALUES_CACHE_BYTES } from "../definitions/constants";
@@ -96,7 +96,6 @@ function getDecodedValuesCacheKey(dataType: DataType, runName: string, metricNam
 function cacheDecodedValues(key: string, values: Float64Array[]) {
   // All series of a metric share one buffer
   const numBytes = (values: Float64Array[]) => values[0]?.buffer.byteLength ?? 0;
-  decodedValuesCache.delete(key);
   decodedValuesCache.set(key, values);
   decodedValuesCacheBytes += numBytes(values);
   for (const [oldestKey, oldestValues] of decodedValuesCache) {
@@ -105,6 +104,10 @@ function cacheDecodedValues(key: string, values: Float64Array[]) {
     decodedValuesCacheBytes -= numBytes(oldestValues);
   }
 }
+
+// Store all in-progress decoding, so that when the same metric is being decoded twice at the same time
+// (e.g. when user leaves a page and comes back quickly), we don't do duplicate works.
+const pendingDecodes = new Map<string, Promise<Float64Array[]>>();
 
 /** Decode the values of every series of a metric in a run: one value per time of the run, NaN for no value. */
 export async function decodeSeriesValues(
@@ -120,14 +123,22 @@ export async function decodeSeriesValues(
     decodedValuesCache.set(key, cachedValues);
     return cachedValues;
   }
-  const runData = PROCESSED_DATA[dataType].runs[runName] as TimeSeriesData;
-  const metric = runData.metrics[metricName];
-  // The values are little-endian, as are typed arrays in browsers
-  const values = new Float64Array(await inflate(metric.values));
-  const numTimes = runData.time_diff.length;
-  const seriesValues = metric.series.map((_, i) => values.subarray(i * numTimes, (i + 1) * numTimes));
-  cacheDecodedValues(key, seriesValues);
-  return seriesValues;
+  let pendingDecode = pendingDecodes.get(key);
+  // If a decoding is already in progress, just wait for it without starting another duplicate work.
+  if (pendingDecode === undefined) {
+    pendingDecode = (async () => {
+      const runData = PROCESSED_DATA[dataType].runs[runName] as TimeSeriesData;
+      const metric = runData.metrics[metricName];
+      // The values are little-endian, as are typed arrays in browsers
+      const values = new Float64Array(await inflate(metric.values));
+      const numTimes = runData.timestamps.length;
+      const seriesValues = metric.series.map((_, i) => values.subarray(i * numTimes, (i + 1) * numTimes));
+      cacheDecodedValues(key, seriesValues);
+      return seriesValues;
+    })().finally(() => pendingDecodes.delete(key));
+    pendingDecodes.set(key, pendingDecode);
+  }
+  return pendingDecode;
 }
 
 /** The runs among the given ones that have the metric. */
@@ -174,18 +185,39 @@ export function useSeriesValues(
   return undefined;
 }
 
-// The line of every decoded series, reused by every render, since plotly.js redraws a graph whenever its arrays are new
-const seriesLines = new WeakMap<Float64Array, { x: number[]; y: Float64Array; numValues: number }>();
+// The x values of every run and the line of every decoded series, reused by every render, since plotly.js redraws a
+// graph whenever its arrays are new
+const seriesTimes = new WeakMap<number[], { utc?: string[]; secondsSinceStart?: number[] }>();
+const seriesLines = new WeakMap<
+  Float64Array,
+  { times: number[] | string[]; x: number[] | string[]; y: Float64Array; numValues: number }
+>();
+
+/** The x values shared by the series of a run: the UTC times, or the seconds since the start of the run. */
+export function getSeriesTimes(dataType: DataType, runName: string, utc: boolean): number[] | string[] {
+  const timestamps = (PROCESSED_DATA[dataType].runs[runName] as TimeSeriesData).timestamps;
+  const times = seriesTimes.get(timestamps) ?? {};
+  seriesTimes.set(timestamps, times);
+  if (utc) {
+    // A date axis shows ISO strings in UTC (plotly.js ignores the Z), but numbers in the browser's time zone
+    times.utc ??= timestamps.map((timestamp) => new Date(timestamp).toISOString());
+    return times.utc;
+  }
+  const start = RUN_INFO.find((run) => run.name === runName)?.collection_start_ms ?? timestamps[0];
+  times.secondsSinceStart ??= timestamps.map((timestamp) => (timestamp - start) / 1000);
+  return times.secondsSinceStart;
+}
 
 /** Build the plotly.js line of a series, from its first to its last value and connected across the times without a value. */
 export function getSeriesTrace(
   name: string,
-  times: number[],
+  times: number[] | string[],
   values: Float64Array,
   visible: Plotly.PlotData["visible"],
 ): Partial<Plotly.PlotData> {
   let line = seriesLines.get(values);
-  if (line === undefined) {
+  // Rebuild the line when the times it was built from change, such as on switching the x-axis
+  if (line === undefined || line.times !== times) {
     let first = values.length;
     let last = -1;
     let numValues = 0;
@@ -196,7 +228,7 @@ export function getSeriesTrace(
         numValues++;
       }
     });
-    line = { x: times.slice(first, last + 1), y: values.subarray(first, last + 1), numValues };
+    line = { times, x: times.slice(first, last + 1), y: values.subarray(first, last + 1), numValues };
     seriesLines.set(values, line);
   }
   return {

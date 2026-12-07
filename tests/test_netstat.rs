@@ -29,6 +29,7 @@ fn generate_netstat_raw_data(
 ) -> Vec<Data> {
     let mut raw_data = Vec::new();
 
+    let base_time = Utc::now();
     for (sample_idx, expected_stats) in expected_per_sample_stats.iter().enumerate() {
         // Generate /proc/net/netstat format data
         let mut netstat_data = String::new();
@@ -75,7 +76,7 @@ fn generate_netstat_raw_data(
         }
 
         let time = TimeEnum::DateTime(
-            Utc::now() + chrono::Duration::seconds((sample_idx as i64) * (interval_seconds as i64)),
+            base_time + chrono::Duration::seconds((sample_idx as i64) * (interval_seconds as i64)),
         );
 
         let netstat_raw = NetstatRaw {
@@ -166,7 +167,7 @@ fn test_process_netstat_raw_data_complex() {
                 metric_name
             );
             assert_eq!(
-                time_series_data.time_diff.len(),
+                time_series_data.timestamps.len(),
                 100,
                 "Should have 100 time points for {}",
                 metric_name
@@ -251,7 +252,8 @@ fn test_process_netstat_raw_data_simple() {
         assert_eq!(ip_metric.series[0].values[2], 10000.0); // Delta: 70000 - 60000
 
         // Check time progression
-        assert_eq!(time_series_data.time_diff, vec![0, 1, 2]);
+        let t0 = time_series_data.timestamps[0];
+        assert_eq!(time_series_data.timestamps, [t0, t0 + 1000, t0 + 2000]);
     } else {
         panic!("Expected TimeSeries data");
     }
@@ -391,26 +393,27 @@ fn test_process_netstat_empty_data() {
 #[test]
 fn test_process_netstat_input_validation() {
     // Test case: Mix of invalid and valid samples - should still create metrics from valid ones
+    let base_time = Utc::now();
     let valid_data1 = NetstatRaw {
-        time: TimeEnum::DateTime(Utc::now()),
+        time: TimeEnum::DateTime(base_time),
         data: "TcpExt: TCPPureAcks TCPHPAcks\nTcpExt: 100 200\n".to_string(),
     };
 
     // Invalid sample (malformed names line)
     let invalid_data = NetstatRaw {
-        time: TimeEnum::DateTime(Utc::now() + chrono::Duration::seconds(1)),
+        time: TimeEnum::DateTime(base_time + chrono::Duration::seconds(1)),
         data: "\nTcpExt: 150 250\n".to_string(),
     };
 
     // Another invalid sample (non-numeric value)
     let invalid_data2 = NetstatRaw {
-        time: TimeEnum::DateTime(Utc::now() + chrono::Duration::seconds(2)),
+        time: TimeEnum::DateTime(base_time + chrono::Duration::seconds(2)),
         data: "TcpExt: TCPPureAcks TCPHPAcks\nTcpExt: invalid_number 300\n".to_string(),
     };
 
     // Valid sample again
     let valid_data2 = NetstatRaw {
-        time: TimeEnum::DateTime(Utc::now() + chrono::Duration::seconds(3)),
+        time: TimeEnum::DateTime(base_time + chrono::Duration::seconds(3)),
         data: "TcpExt: TCPPureAcks TCPHPAcks\nTcpExt: 200 350\n".to_string(),
     };
 

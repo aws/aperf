@@ -484,7 +484,8 @@ fn test_ena_time_progression_multi_interface() {
     let mut ena = EnaStat::new();
     let ts = unwrap_time_series(ena.process_raw_data(&ReportParams::new(), raw).unwrap());
 
-    assert_eq!(ts.time_diff, vec![0, 5, 10]);
+    let t0 = ts.timestamps[0];
+    assert_eq!(ts.timestamps, [t0, t0 + 5000, t0 + 10000]);
 }
 
 #[test]

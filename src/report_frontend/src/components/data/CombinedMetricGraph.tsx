@@ -1,7 +1,7 @@
 import { DataType, TimeSeriesData } from "../../definitions/types";
 import { CPU_DATA_TYPES, PROCESSED_DATA, RUNS } from "../../definitions/data-config";
 import { useReportState } from "../ReportStateProvider";
-import { getSeriesTrace, shouldShowCpuSeries, useSeriesValues } from "../../utils/utils";
+import { getSeriesTimes, getSeriesTrace, shouldShowCpuSeries, useSeriesValues } from "../../utils/utils";
 import { MAX_SERIES_PER_GRAPH } from "../../definitions/constants";
 import { Box } from "@cloudscape-design/components";
 import React from "react";
@@ -75,7 +75,7 @@ export default function (props: CombinedMetricGraphProps) {
   const seriesData = visibleSeries.map(({ runName, seriesName, seriesIndex }) =>
     getSeriesTrace(
       `${runName}:${seriesName}`,
-      (PROCESSED_DATA[props.dataType].runs[runName] as TimeSeriesData).time_diff,
+      getSeriesTimes(props.dataType, runName, false),
       values.get(runName)[seriesIndex],
       true,
     ),
@@ -87,6 +87,7 @@ export default function (props: CombinedMetricGraphProps) {
       layout={{
         xaxis: {
           title: "Time Diff",
+          hoverformat: ".3f",
           gridcolor: darkMode ? "#404040" : "#e0e0e0",
         },
         yaxis: {

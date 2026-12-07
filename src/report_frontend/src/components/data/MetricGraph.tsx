@@ -1,55 +1,28 @@
 import React from "react";
-import { DataType, TimeSeriesData, TimeSeriesMetricProps } from "../../definitions/types";
+import { TimeSeriesData, TimeSeriesMetricProps } from "../../definitions/types";
 import { useReportState } from "../ReportStateProvider";
 import { CPU_DATA_TYPES, PROCESSED_DATA, RUNS } from "../../definitions/data-config";
 import Plot from "react-plotly.js";
 import { Button, Popover, SpaceBetween } from "@cloudscape-design/components";
-import { getSeriesTrace, getTimeSeriesMetricUnit, shouldShowCpuSeries, useSeriesValues } from "../../utils/utils";
+import {
+  getSeriesTimes,
+  getSeriesTrace,
+  getTimeSeriesMetricUnit,
+  shouldShowCpuSeries,
+  useSeriesValues,
+} from "../../utils/utils";
 import { DataUnavailableBox, MetricDecodingStatusBox } from "./StatusBoxes";
 import MetricGraph from "./MetricGraph";
 import { DATA_DESCRIPTIONS } from "../../definitions/data-descriptions";
 import MetricStatsDisplay from "./MetricStatsDisplay";
 
 /**
- * Transform processed time series data into the format required by plotly.js.
- */
-function getSeriesData(
-  dataType: DataType,
-  runName: string,
-  metricName: string,
-  seriesValues: Float64Array[],
-  selectedAggregate: boolean,
-  selectedCpus: Set<number>,
-): {
-  seriesData: Partial<Plotly.PlotData>[];
-  valueRange: number[];
-} {
-  const runData = PROCESSED_DATA[dataType].runs[runName] as TimeSeriesData;
-  const metric = runData.metrics[metricName];
-
-  const isCpuDataType = CPU_DATA_TYPES.includes(dataType);
-  const seriesData = metric.series.map((seriesName, i) =>
-    getSeriesTrace(
-      seriesName,
-      runData.time_diff,
-      seriesValues[i],
-      isCpuDataType &&
-        !shouldShowCpuSeries(seriesName, i === metric.default_stats_series_idx, selectedAggregate, selectedCpus)
-        ? "legendonly"
-        : true,
-    ),
-  );
-
-  const valueRange = metric.value_range;
-
-  return { seriesData, valueRange };
-}
-
-/**
  * This component renders a single metric graph of a particular time series metric of an APerf run.
  */
 export default function (props: TimeSeriesMetricProps) {
-  const { selectedCpusPerRun, darkMode } = useReportState();
+  const { selectedCpusPerRun, darkMode, combineGraphs, showUtcTime } = useReportState();
+  // Combined graphs lock the time axis to seconds since start
+  const utc = showUtcTime && !combineGraphs;
   const values = useSeriesValues(props.dataType, props.metricName, [props.runName]);
 
   const metric = (PROCESSED_DATA[props.dataType].runs[props.runName] as TimeSeriesData)?.metrics[props.metricName];
@@ -60,13 +33,19 @@ export default function (props: TimeSeriesMetricProps) {
     return <MetricDecodingStatusBox error={values} />;
   }
 
-  const { seriesData, valueRange } = getSeriesData(
-    props.dataType,
-    props.runName,
-    props.metricName,
-    values.get(props.runName),
-    selectedCpusPerRun[props.runName].aggregate,
-    selectedCpusPerRun[props.runName].cpus,
+  const isCpuDataType = CPU_DATA_TYPES.includes(props.dataType);
+  const { aggregate, cpus } = selectedCpusPerRun[props.runName];
+  const times = getSeriesTimes(props.dataType, props.runName, utc);
+  const seriesValues = values.get(props.runName);
+  const seriesData = metric.series.map((seriesName, i) =>
+    getSeriesTrace(
+      seriesName,
+      times,
+      seriesValues[i],
+      isCpuDataType && !shouldShowCpuSeries(seriesName, i === metric.default_stats_series_idx, aggregate, cpus)
+        ? "legendonly"
+        : true,
+    ),
   );
 
   return (
@@ -74,7 +53,10 @@ export default function (props: TimeSeriesMetricProps) {
       data={seriesData}
       layout={{
         xaxis: {
-          title: "Seconds",
+          title: utc ? "Time (UTC)" : "Seconds",
+          type: utc ? "date" : "linear",
+          hoverformat: utc ? "%H:%M:%S.%L" : ".3f",
+          tickformat: utc ? "%H:%M:%S\n%b %d, %Y" : undefined,
           gridcolor: darkMode ? "#404040" : "#e0e0e0",
         },
         yaxis: {
@@ -89,7 +71,7 @@ export default function (props: TimeSeriesMetricProps) {
               value: ".2~s",
             },
           ],
-          range: valueRange,
+          range: metric.value_range,
           gridcolor: darkMode ? "#404040" : "#e0e0e0",
         },
         autosize: true,

@@ -20,6 +20,7 @@ fn setup_test_env() -> (TempDir, PathBuf, PathBuf, ReportParams) {
         report_dir: report_dir.clone(),
         run_name: "test_run".to_string(),
         collection_start: None,
+        interval: 1,
         pmu_counter_mode: String::new(),
         aperf_process_pids: Vec::new(),
         page_size: 0,

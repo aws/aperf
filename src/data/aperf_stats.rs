@@ -276,15 +276,16 @@ fn spread_sub_process_usages_into_stats(
         return;
     }
 
-    // Find the index within all_aperf_stats for the stats at each second.
+    // Find the index within all_aperf_stats of the stats at each second (times are rounded).
     let mut index_of_second: HashMap<u64, usize> = HashMap::new();
     for (index, aperf_stats) in all_aperf_stats.iter().enumerate() {
-        if let TimeEnum::DateTime(_) = aperf_stats.time {
-            if let TimeEnum::TimeDiff(second) =
-                aperf_stats.time - TimeEnum::DateTime(collection_start)
-            {
-                index_of_second.insert(second, index);
-            }
+        let TimeEnum::DateTime(time) = aperf_stats.time else {
+            continue;
+        };
+        // Stats from before the collection start get no usage
+        let offset_ms = (time - collection_start).num_milliseconds();
+        if offset_ms >= 0 {
+            index_of_second.insert((offset_ms as u64 + 500) / 1000, index);
         }
     }
 
@@ -344,8 +345,7 @@ impl ProcessData for AperfStats {
         report_params: &ReportParams,
         _raw_data: Vec<Data>,
     ) -> Result<AperfData> {
-        let mut time_series_data_processor =
-            time_series_data_processor_with_sum_aggregate!(report_params.collection_start);
+        let mut time_series_data_processor = time_series_data_processor_with_sum_aggregate!();
         time_series_data_processor.set_aggregate_series_name("total");
 
         let (raw_aperf_stats_file, _) = match self.get_raw_data_file(&report_params.run_data_dir) {
@@ -379,21 +379,11 @@ impl ProcessData for AperfStats {
             };
         }
 
-        if let Some(collection_start) = report_params
+        if let Some(TimeEnum::DateTime(collection_start)) = report_params
             .collection_start
             .or_else(|| values.first().map(|aperf_stats| aperf_stats.time))
         {
-            // Stats recorded before the collection started, such as the time spent preparing the
-            // collectors, have no second of their own. Anchor them at the collection start so they
-            // land at second 0.
-            for aperf_stats in &mut values {
-                if aperf_stats.time < collection_start {
-                    aperf_stats.time = collection_start;
-                }
-            }
-            if let TimeEnum::DateTime(collection_start) = collection_start {
-                spread_sub_process_usages_into_stats(&mut values, collection_start);
-            }
+            spread_sub_process_usages_into_stats(&mut values, collection_start);
         }
 
         for value in values {

@@ -27,6 +27,7 @@ fn generate_meminfo_raw_data(
 ) -> Vec<Data> {
     let mut raw_data = Vec::new();
 
+    let base_time = Utc::now();
     for (sample_idx, expected_stats) in expected_per_sample_stats.iter().enumerate() {
         // Generate /proc/meminfo format data with only the fields that have data
         let mut meminfo_data = String::new();
@@ -51,7 +52,7 @@ fn generate_meminfo_raw_data(
         }
 
         let time = TimeEnum::DateTime(
-            Utc::now() + chrono::Duration::seconds((sample_idx as i64) * (interval_seconds as i64)),
+            base_time + chrono::Duration::seconds((sample_idx as i64) * (interval_seconds as i64)),
         );
 
         let meminfo_raw = MeminfoDataRaw {
@@ -217,7 +218,8 @@ fn test_process_meminfo_raw_data_simple() {
         assert!((mem_free.series[0].values[2] - 4190208.0).abs() < 1e-5); // 4194304 - 4 * 1024
 
         // Check time progression
-        assert_eq!(time_series_data.time_diff, vec![0, 1, 2]);
+        let t0 = time_series_data.timestamps[0];
+        assert_eq!(time_series_data.timestamps, [t0, t0 + 1000, t0 + 2000]);
     } else {
         panic!("Expected TimeSeries data");
     }
@@ -267,6 +269,7 @@ fn test_process_meminfo_hugepages_no_conversion() {
 #[test]
 fn test_process_meminfo_per_size_hugetlb_counters() {
     let mut raw_data = Vec::new();
+    let base_time = Utc::now();
     for sample_idx in 0..3u64 {
         let data = format!(
             "MemTotal:       16384 kB\n\
@@ -279,7 +282,7 @@ fn test_process_meminfo_per_size_hugetlb_counters() {
             100 + sample_idx,
             5 + sample_idx,
         );
-        let time = TimeEnum::DateTime(Utc::now() + chrono::Duration::seconds(sample_idx as i64));
+        let time = TimeEnum::DateTime(base_time + chrono::Duration::seconds(sample_idx as i64));
         raw_data.push(Data::MeminfoDataRaw(MeminfoDataRaw {
             hugetlb_files: Vec::new(),
             time,
@@ -388,6 +391,7 @@ fn test_process_meminfo_missing_optional_fields() {
 #[test]
 fn test_process_meminfo_hugetlb_unused_derived_metrics() {
     let mut raw_data = Vec::new();
+    let base_time = Utc::now();
     for sample_idx in 0..3u64 {
         let data = "MemTotal:       1048576 kB\n\
              Hugetlb:         204800 kB\n\
@@ -399,7 +403,7 @@ fn test_process_meminfo_hugetlb_unused_derived_metrics() {
              HugePages_Free_2048kB: 60\n\
              HugePages_Rsvd_2048kB: 10\n"
             .to_string();
-        let time = TimeEnum::DateTime(Utc::now() + chrono::Duration::seconds(sample_idx as i64));
+        let time = TimeEnum::DateTime(base_time + chrono::Duration::seconds(sample_idx as i64));
         raw_data.push(Data::MeminfoDataRaw(MeminfoDataRaw {
             hugetlb_files: Vec::new(),
             time,

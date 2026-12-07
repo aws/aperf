@@ -86,8 +86,8 @@ impl AperfData {
 pub struct TimeSeriesData {
     /// A map from the metric name to the metric's contents.
     pub metrics: HashMap<String, TimeSeriesMetric>,
-    /// The timestamp (x-axis) of each value, shared by all metrics.
-    pub time_diff: Vec<u64>,
+    /// The timestamp (x-axis, epoch milliseconds) of each value, shared by all metrics.
+    pub timestamps: Vec<i64>,
     /// A list of all metric names to provide ordering for the graphs in the frontend.
     pub sorted_metric_names: Vec<String>,
 }

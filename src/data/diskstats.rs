@@ -135,13 +135,13 @@ impl ProcessData for Diskstats {
 
     fn process_raw_data(
         &mut self,
-        report_params: &ReportParams,
+        _report_params: &ReportParams,
         raw_data: Vec<Data>,
     ) -> Result<AperfData> {
         // For diskstats there is no easy way to compute or find the aggregate metric, so to assign
         // stats to a metric, we use the stats of the series with the largest average value
         let mut time_series_data_processor =
-            time_series_data_processor_with_max_series_aggregate!(report_params.collection_start);
+            time_series_data_processor_with_max_series_aggregate!();
 
         for buffer in raw_data {
             let raw_value = match buffer {

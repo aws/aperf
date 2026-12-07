@@ -20,8 +20,8 @@ pub fn create_time_series_data_multi_series(
 
         for (idx, (series_name, values)) in series_list.into_iter().enumerate() {
             let is_aggregate = idx == num_series - 1;
-            if ts_data.time_diff.len() < values.len() {
-                ts_data.time_diff = (0..values.len() as u64).collect();
+            if ts_data.timestamps.len() < values.len() {
+                ts_data.timestamps = (0..values.len() as i64).map(|i| i * 1000).collect();
             }
             let series = Series {
                 series_name: series_name.unwrap_or("").to_string(),
