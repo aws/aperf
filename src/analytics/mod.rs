@@ -23,7 +23,8 @@ pub use rule_templates::{
     time_series_stat_threshold_rule,
 };
 use rules::multi_data_rules::{
-    get_multi_data_rules, LowPerfEventMuxIntervalRule, PreemptLazyDetectedRule,
+    get_multi_data_rules, LargeFolioCompactionStallRule, LowPerfEventMuxIntervalRule,
+    PreemptLazyDetectedRule,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Mutex};
@@ -268,7 +269,11 @@ macro_rules! multi_data_analytical_rules {
 }
 
 // Register all multi-data-type rule templates here
-multi_data_analytical_rules!(PreemptLazyDetectedRule, LowPerfEventMuxIntervalRule);
+multi_data_analytical_rules!(
+    PreemptLazyDetectedRule,
+    LowPerfEventMuxIntervalRule,
+    LargeFolioCompactionStallRule
+);
 
 #[cfg(test)]
 mod tests {

@@ -59,11 +59,20 @@ impl AnalyzeData for Vmstat {
                 message: "The runs used different proportions of the kernel's dirty page buffer, which can affect throughput on write-heavy workloads.",
             ),
             time_series_stat_threshold!(
+                name: "Frequent Direct Memory Compaction",
+                metric: "compact_stall",
+                stat: Stat::Average,
+                comparator: Comparator::GreaterEqual,
+                threshold: 20.0,
+                score: Score::Concerning,
+                message: "Processes often stopped to compact memory themselves to get a physically contiguous block, and each stall pauses the process for the whole attempt. Check Memory Compaction Failures here and the free blocks by size in the Memory Allocation data.",
+            ),
+            time_series_stat_threshold!(
                 name: "Failing Memory Compaction",
                 metric: "compact_fail",
                 stat: Stat::Average,
                 comparator: Comparator::GreaterEqual,
-                threshold: 2.0,
+                threshold: 10.0,
                 score: Score::Poor,
                 message: "The workload repeatedly stopped to compact memory in order to get a physically contiguous block, and the compaction did not produce one, so the time spent waiting achieved nothing.",
             ),
@@ -102,5 +111,59 @@ impl AnalyzeData for Vmstat {
                 message: "The workload had to free memory itself before its allocations could proceed, which stops it from running until enough memory is freed.",
             ),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::analytics::DataFindings;
+    use crate::data::common::data_formats::{
+        AperfData, DataFormat, ProcessedData, Series, TimeSeriesData, TimeSeriesMetric,
+    };
+    use crate::data::common::processed_data_accessor::ProcessedDataAccessor;
+    use crate::data::vmstat::Vmstat;
+    use crate::data::AnalyzeData;
+
+    fn fired_rules(metric_name: &str, values: Vec<f64>) -> Vec<String> {
+        let mut pd = ProcessedData::new("vmstat".to_string());
+        pd.data_format = DataFormat::TimeSeries;
+        let mut metric = TimeSeriesMetric::new(metric_name.to_string());
+        let mut ts = TimeSeriesData {
+            time_diff: (0..values.len() as u64).collect(),
+            ..Default::default()
+        };
+        metric.series.push(Series {
+            series_name: "values".to_string(),
+            values,
+            is_aggregate: false,
+        });
+        ts.metrics.insert(metric_name.to_string(), metric);
+        pd.runs.insert("r1".to_string(), AperfData::TimeSeries(ts));
+
+        let mut findings = DataFindings::default();
+        let mut acc = ProcessedDataAccessor::new();
+        for rule in Vmstat::new().get_analytical_rules() {
+            rule.analyze(&mut findings, &mut pd, &mut acc);
+        }
+        findings
+            .per_run_findings
+            .values()
+            .flat_map(|run| run.findings.values().flatten())
+            .map(|finding| finding.rule_name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn frequent_direct_compaction_threshold() {
+        let name = "Frequent Direct Memory Compaction".to_string();
+        assert!(fired_rules("compact_stall", vec![20.0, 20.0]).contains(&name));
+        assert!(!fired_rules("compact_stall", vec![19.9, 19.9]).contains(&name));
+    }
+
+    #[test]
+    fn failing_compaction_threshold() {
+        let name = "Failing Memory Compaction".to_string();
+        assert!(fired_rules("compact_fail", vec![10.0, 10.0]).contains(&name));
+        assert!(!fired_rules("compact_fail", vec![9.9, 9.9]).contains(&name));
     }
 }
