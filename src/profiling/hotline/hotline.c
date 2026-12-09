@@ -51,7 +51,6 @@ void init_perf_hardware_event(cpu_session_t *session) {
                      PERF_SAMPLE_DATA_SRC | PERF_SAMPLE_IDENTIFIER | PERF_SAMPLE_BRANCH_STACK;
   attr.sample_period = cpu_system_config.frequency / profile_configuration.hotline_frequency;
   attr.sample_id_all = 1;
-  attr.context_switch = 1;
   attr.aux_watermark = AUX_WATERMARK;
   attr.exclude_guest = 1;
   attr.branch_sample_type = PERF_SAMPLE_BRANCH_ANY;
@@ -122,6 +121,8 @@ void mmap_perf_buffers(cpu_session_t *session) {
   session->meta_page = meta_page;
   session->perf_software_buffer = (char *)meta_page + cpu_system_config.page_size;
   session->perf_aux_buffer = aux_buffer;
+  session->record_buffer_mask = meta_page->data_size - 1;
+  session->aux_buffer_mask = meta_page->aux_size - 1;
 }
 
 /// @brief initializes the hardware and software perf events for a CPU session
@@ -138,18 +139,13 @@ void init_perf_events(cpu_session_t *session) {
   ASSERT(ret != -1, "Failed to set software event to non-blocking.");
 }
 
-/// @brief Toggles the PMU to either enable, disable, or reset
+/// @brief Toggles the CPU's software and SPE perf events (enable, disable, or reset). The software
+/// event goes first, so it is already recording kernel records when SPE starts sampling.
 /// @param session Active CPU session
 /// @param toggle Flag to toggle to
 void toggle_pmu(cpu_session_t *session, uint64_t toggle) {
-  int ret;
-  ret = ioctl(session->hardware_fd, toggle, 0);
-  ret = ioctl(session->software_fd, toggle, 0);
-  // we don't need to toggle the software_fd after this. This is because
-  // hardware_fd is the leader of the group, and both are going to be scheduled
-  // together, so if hardware_fd is disabled, software_fd is essentially
-  // disabled (cannot be scheduled).
-  ASSERT(ret != -1, "Failed to toggle hardware PMU");
+  ASSERT(ioctl(session->software_fd, toggle, 0) != -1, "Failed to toggle software perf event.");
+  ASSERT(ioctl(session->hardware_fd, toggle, 0) != -1, "Failed to toggle hardware perf event.");
 }
 
 /// @brief Configures the time conversions for the perf event so we can convert
@@ -273,16 +269,15 @@ static struct perf_event_header *next_kernel_record(cpu_session_t *session, uint
                                                     uint64_t max_ts) {
   if (tail + sizeof(struct perf_event_header) >= session->kernel_record_head) return NULL;
 
-  // `data_size` is a power of two (perf requires it)
-  uint64_t data_size = session->meta_page->data_size, offset = tail & (data_size - 1);
+  uint64_t offset = tail & session->record_buffer_mask;
   struct perf_event_header *header =
       (struct perf_event_header *)((char *)session->perf_software_buffer + offset);
 
   if (tail + header->size > session->kernel_record_head) return NULL;
-  if (offset + header->size > data_size) {
+  uint64_t first = session->record_buffer_mask + 1 - offset;  // bytes left before the buffer's end
+  if (header->size > first) {
     // the record crosses the buffer's end, so join its two parts in `wrapped_kernel_record`. Its
     // header always fits before the end, since records are 8-byte multiples.
-    uint64_t first = data_size - offset;
     memcpy(session->wrapped_kernel_record, header, first);
     memcpy(session->wrapped_kernel_record + first, session->perf_software_buffer,
            header->size - first);
@@ -414,7 +409,6 @@ void process_non_mmap_table_records_up_to_ts(cpu_session_t *session, uint64_t ta
 /// @return Timestamp of the CPU's next pending SPE sample, or UINT64_MAX if it has none
 uint64_t process_spe_samples_up_to_ts(cpu_session_t *session, uint64_t target_ts) {
   void *aux = session->perf_aux_buffer;
-  uint64_t aux_size = session->meta_page->aux_size;
   uint64_t aux_head = session->meta_page->aux_head;
 
   // "On SMP-capable platforms, after reading the data_head value, user space
@@ -428,8 +422,7 @@ uint64_t process_spe_samples_up_to_ts(cpu_session_t *session, uint64_t target_ts
   uint64_t last_processed_ts = 0;
 
   while (aux_tail + sizeof(spe_record_raw_t) <= aux_head) {
-    // `aux_size` is a power of two (perf requires it)
-    spe_record_raw_t *sample = (spe_record_raw_t *)(aux + (aux_tail & (aux_size - 1)));
+    spe_record_raw_t *sample = (spe_record_raw_t *)(aux + (aux_tail & session->aux_buffer_mask));
 
     uint64_t timestamp = sample->timestamp;
 

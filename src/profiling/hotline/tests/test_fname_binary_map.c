@@ -49,8 +49,14 @@ void test_get_line_at_line_number() {
   fclose(temp);
 }
 
+void test_unmappable_binary_is_skipped() {
+  // /dev/zero opens but has size 0, so mmap fails
+  assert(get_fname_binary_map_entry("/dev/zero") == NULL);
+}
+
 void test_fname_binary_map() {
   test_init_fname_binary_btree();
   test_get_absolute_source_path();
   test_get_line_at_line_number();
+  test_unmappable_binary_is_skipped();
 }
