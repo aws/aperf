@@ -35,6 +35,8 @@ typedef struct cpu_session {
   volatile struct perf_event_mmap_page *meta_page;
   void *perf_software_buffer;
   void *perf_aux_buffer;
+  // buffer size - 1 (perf requires buffer sizes to be powers of two)
+  uint64_t record_buffer_mask, aux_buffer_mask;
 
   pid_t active_pid;
 

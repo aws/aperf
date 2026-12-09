@@ -30,13 +30,13 @@ static void reset_cpus() {
   memset(cpus, 0, sizeof(cpus));
   memset(test_sessions, 0, sizeof(test_sessions));
   for (int c = 0; c < NUM_TEST_CPUS; c++) {
-    cpus[c].meta.data_size = RECORD_BUFFER_SIZE;
-    cpus[c].meta.aux_size = sizeof(cpus[c].aux);
     cpus[c].meta.time_mult = 1;  // SPE timestamps are already perf time (no conversion)
     test_sessions[c].cpu = c;
     test_sessions[c].meta_page = &cpus[c].meta;
     test_sessions[c].perf_software_buffer = cpus[c].records;
     test_sessions[c].perf_aux_buffer = cpus[c].aux;
+    test_sessions[c].record_buffer_mask = RECORD_BUFFER_SIZE - 1;
+    test_sessions[c].aux_buffer_mask = sizeof(cpus[c].aux) - 1;
     test_sessions[c].wrapped_kernel_record = cpus[c].wrapped_kernel_record;
   }
   sessions = test_sessions;

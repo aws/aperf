@@ -112,7 +112,10 @@ binary_info_t *load_binary(const char *filename) {
 
   // Map file into memory
   info->map = mmap(NULL, info->size, PROT_READ, MAP_PRIVATE, fd, 0);
-  ASSERT(info->map != MAP_FAILED, "Failed to mmap binary.");
+  if (info->map == MAP_FAILED) {  // e.g., a zero-size file such as /dev/zero
+    fprintf(stderr, "Non-fatal: Cannot mmap binary %s\n", filename);
+    goto cleanup_fd;
+  }
 
   // Parse ELF header
   info->ehdr = (Elf64_Ehdr *)info->map;
