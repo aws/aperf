@@ -449,7 +449,7 @@ mod tests {
         for (run, values) in runs {
             let mut metric = TimeSeriesMetric::new(metric_name.to_string());
             let mut ts = TimeSeriesData {
-                time_diff: (0..values.len() as u64).collect(),
+                timestamps: (0..values.len() as i64).map(|i| i * 1000).collect(),
                 ..Default::default()
             };
             metric.series.push(Series {
