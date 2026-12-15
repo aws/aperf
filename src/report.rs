@@ -113,6 +113,7 @@ impl RunsInfo {
                         .insert(deduped_run_name.clone(), collection_start);
                 }
                 if let Some(collection_end) = meta_data.collection_end {
+                    report_params.collection_end = Some(collection_end);
                     self.per_run_end_time
                         .insert(deduped_run_name.clone(), collection_end);
                 }

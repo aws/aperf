@@ -213,6 +213,18 @@ impl ProcessData for SystemInfo {
             );
         }
 
+        for (key, time) in [
+            ("Collection Start", report_params.collection_start),
+            ("Collection End", report_params.collection_end),
+        ] {
+            if let Some(TimeEnum::DateTime(time)) = time {
+                key_values.insert(
+                    key.to_string(),
+                    time.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                );
+            }
+        }
+
         let mut key_value_group = KeyValueGroup::default();
         key_value_group.key_values = key_values;
         key_value_data

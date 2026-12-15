@@ -2,7 +2,7 @@ use aperf::data::common::data_formats::AperfData;
 use aperf::data::systeminfo::{EC2Metadata, SystemInfo};
 use aperf::data::{Data, ProcessData, TimeEnum};
 use aperf::data_processing::ReportParams;
-use chrono::Utc;
+use chrono::{TimeZone, Utc};
 
 fn create_test_systeminfo() -> SystemInfo {
     SystemInfo {
@@ -128,6 +128,35 @@ fn test_process_raw_data_na_metadata() {
             assert_eq!(
                 key_value_group.key_values.get("Local Hostname").unwrap(),
                 "N/A"
+            );
+        }
+        _ => panic!("Expected KeyValue data type"),
+    }
+}
+
+#[test]
+fn test_process_raw_data_collection_times() {
+    let mut systeminfo = SystemInfo::new();
+    let mut params = ReportParams::new();
+    params.collection_start = Some(TimeEnum::DateTime(
+        Utc.with_ymd_and_hms(2026, 12, 15, 5, 36, 25).unwrap(),
+    ));
+    params.collection_end = Some(TimeEnum::DateTime(
+        Utc.with_ymd_and_hms(2026, 12, 15, 5, 51, 25).unwrap(),
+    ));
+
+    let result = systeminfo.process_raw_data(&params, vec![]).unwrap();
+
+    match result {
+        AperfData::KeyValue(key_value_data) => {
+            let key_values = &key_value_data.key_value_groups.get("").unwrap().key_values;
+            assert_eq!(
+                key_values.get("Collection Start").unwrap(),
+                "2026-12-15 05:36:25 UTC"
+            );
+            assert_eq!(
+                key_values.get("Collection End").unwrap(),
+                "2026-12-15 05:51:25 UTC"
             );
         }
         _ => panic!("Expected KeyValue data type"),

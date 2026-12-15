@@ -1,5 +1,7 @@
 export const APERF_SERVICE_NAME = "APerf";
 
+export const APERF_GITHUB_URL = "https://github.com/aws/aperf";
+
 /**
  * The default maximum number of metric graphs to render in a page
  */
