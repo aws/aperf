@@ -15,7 +15,7 @@ strip = "debuginfo" # Strip debuginfo only. Stack traces still work. Won't work 
 [build-dependencies]
 anyhow = "1.0"
 vergen = { version = "8.3", features = ["build", "git", "gitcl"] }
-cc = "1.0"
+cc = "1.2"
 
 [lib]
 name = "aperf"

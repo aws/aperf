@@ -24,12 +24,12 @@ impl TimeSeriesDataBuilder {
         }
     }
 
-    pub fn add_component_line(&mut self, component_name: &String) {
+    pub fn add_component_line(&mut self, component_name: &str) {
         self.raw_data.push_str(component_name);
         self.raw_data.push_str(":\n");
     }
 
-    pub fn add_metric_line(&mut self, metric_name: &String, metric_value: &String) {
+    pub fn add_metric_line(&mut self, metric_name: &str, metric_value: &str) {
         let metric_line = format!("{} {}", metric_name, metric_value);
         self.raw_data.push_str(metric_line.trim());
         self.raw_data.push('\n');
@@ -87,19 +87,19 @@ mod tests {
     #[test]
     fn test_builder_single_component_single_metric() {
         let mut builder = TimeSeriesDataBuilder::new();
-        builder.add_component_line(&"eth0".to_string());
-        builder.add_metric_line(&"tx_bytes".to_string(), &"1234".to_string());
+        builder.add_component_line("eth0");
+        builder.add_metric_line("tx_bytes", "1234");
         assert_eq!(builder.get_data(), "eth0:\ntx_bytes 1234\n");
     }
 
     #[test]
     fn test_builder_multiple_components() {
         let mut builder = TimeSeriesDataBuilder::new();
-        builder.add_component_line(&"eth0".to_string());
-        builder.add_metric_line(&"tx_bytes".to_string(), &"100".to_string());
-        builder.add_metric_line(&"rx_bytes".to_string(), &"200".to_string());
-        builder.add_component_line(&"eth1".to_string());
-        builder.add_metric_line(&"tx_bytes".to_string(), &"300".to_string());
+        builder.add_component_line("eth0");
+        builder.add_metric_line("tx_bytes", "100");
+        builder.add_metric_line("rx_bytes", "200");
+        builder.add_component_line("eth1");
+        builder.add_metric_line("tx_bytes", "300");
 
         let data = builder.get_data();
         assert_eq!(
@@ -111,10 +111,10 @@ mod tests {
     #[test]
     fn test_builder_trims_outer_whitespace() {
         let mut builder = TimeSeriesDataBuilder::new();
-        builder.add_component_line(&"c".to_string());
+        builder.add_component_line("c");
         // trim() only strips leading/trailing whitespace from the combined "name value" line.
         // Internal whitespace (from padded values like "  42  ") is preserved between name and value.
-        builder.add_metric_line(&"counter".to_string(), &"42".to_string());
+        builder.add_metric_line("counter", "42");
         let data = builder.get_data();
         assert_eq!(data, "c:\ncounter 42\n");
     }
@@ -124,8 +124,8 @@ mod tests {
         // When /sys files return values with whitespace like "  42  ", the builder
         // preserves the internal spacing. The parser handles this via split_whitespace.
         let mut builder = TimeSeriesDataBuilder::new();
-        builder.add_component_line(&"c".to_string());
-        builder.add_metric_line(&"counter".to_string(), &"  42  ".to_string());
+        builder.add_component_line("c");
+        builder.add_metric_line("counter", "  42  ");
         let data = builder.get_data();
         // trim() strips leading/trailing but "counter   42" has internal spaces
         assert!(data.contains("counter"), "got: {}", data);
@@ -142,9 +142,9 @@ mod tests {
     #[test]
     fn test_roundtrip_single_component() {
         let mut builder = TimeSeriesDataBuilder::new();
-        builder.add_component_line(&"eth0".to_string());
-        builder.add_metric_line(&"tx_bytes".to_string(), &"100".to_string());
-        builder.add_metric_line(&"rx_bytes".to_string(), &"200".to_string());
+        builder.add_component_line("eth0");
+        builder.add_metric_line("tx_bytes", "100");
+        builder.add_metric_line("rx_bytes", "200");
 
         let parsed = parse_common_raw_time_series_data(&builder.get_data());
 
@@ -156,12 +156,12 @@ mod tests {
     #[test]
     fn test_roundtrip_multiple_components_same_metrics() {
         let mut builder = TimeSeriesDataBuilder::new();
-        builder.add_component_line(&"eth0".to_string());
-        builder.add_metric_line(&"tx_bytes".to_string(), &"100".to_string());
-        builder.add_metric_line(&"rx_bytes".to_string(), &"200".to_string());
-        builder.add_component_line(&"eth1".to_string());
-        builder.add_metric_line(&"tx_bytes".to_string(), &"300".to_string());
-        builder.add_metric_line(&"rx_bytes".to_string(), &"400".to_string());
+        builder.add_component_line("eth0");
+        builder.add_metric_line("tx_bytes", "100");
+        builder.add_metric_line("rx_bytes", "200");
+        builder.add_component_line("eth1");
+        builder.add_metric_line("tx_bytes", "300");
+        builder.add_metric_line("rx_bytes", "400");
 
         let parsed = parse_common_raw_time_series_data(&builder.get_data());
 
@@ -176,10 +176,10 @@ mod tests {
     #[test]
     fn test_roundtrip_components_with_different_metrics() {
         let mut builder = TimeSeriesDataBuilder::new();
-        builder.add_component_line(&"efa0".to_string());
-        builder.add_metric_line(&"tx_bytes".to_string(), &"100".to_string());
-        builder.add_component_line(&"efa1".to_string());
-        builder.add_metric_line(&"rdma_write_bytes".to_string(), &"500".to_string());
+        builder.add_component_line("efa0");
+        builder.add_metric_line("tx_bytes", "100");
+        builder.add_component_line("efa1");
+        builder.add_metric_line("rdma_write_bytes", "500");
 
         let parsed = parse_common_raw_time_series_data(&builder.get_data());
 

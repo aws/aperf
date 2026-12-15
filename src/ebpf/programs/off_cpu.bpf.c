@@ -4,6 +4,7 @@
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_tracing.h>
 #include "off_cpu.h"
+#include "aperf_run_time.h"
 
 char LICENSE[] SEC("license") = "Dual MIT/GPL";
 
@@ -96,16 +97,12 @@ static __always_inline long task_state(struct task_struct *t)
 	return BPF_CORE_READ((struct task_struct___pre514 *)t, state);
 }
 
-/* On each context switch, handle both tasks: the one leaving the CPU (prev)
- * and the one returning (next). Dying and runnable tasks, and blocks shorter than
- * min_block_ns, are skipped, as is every switch past stop_at_ns. */
-SEC("tp_btf/sched_switch")
-int BPF_PROG(off_cpu, bool preempt, struct task_struct *prev, struct task_struct *next)
+/* Handle both tasks of a context switch: the one leaving the CPU (prev) and the one
+ * returning (next). Dying and runnable tasks, and blocks shorter than min_block_ns, are
+ * skipped. */
+static __always_inline void record_switch(unsigned long long *ctx, __u64 now, bool preempt,
+					  struct task_struct *prev, struct task_struct *next)
 {
-	__u64 now = bpf_ktime_get_ns();
-
-	if (now > stop_at_ns)
-		return 0;
 	__u32 next_pid = BPF_CORE_READ(next, pid);
 	__u32 prev_pid = BPF_CORE_READ(prev, pid);
 	__u32 prev_tgid = BPF_CORE_READ(prev, tgid);
@@ -153,13 +150,13 @@ int BPF_PROG(off_cpu, bool preempt, struct task_struct *prev, struct task_struct
 	// Incoming task (next): pop its START entry and add the blocked time to COUNTS.
 	struct off_cpu_start *sp = bpf_map_lookup_elem(&START, &next_pid);
 	if (!sp)
-		return 0;
+		return;
 	struct off_cpu_start s = *sp;
 	bpf_map_delete_elem(&START, &next_pid);
 	__u64 delta = now > s.ts_ns ? now - s.ts_ns : 0;
 	stat_inc(duration_band(delta));
 	if (delta < min_block_ns)
-		return 0;
+		return;
 	stat_inc(OFF_CPU_STAT_EVENTS_TOTAL);
 	stat_add(OFF_CPU_STAT_TOTAL_NS, delta);
 	if (s.kstack_miss == OFF_CPU_STACK_COLLISION)
@@ -205,12 +202,12 @@ int BPF_PROG(off_cpu, bool preempt, struct task_struct *prev, struct task_struct
 		};
 
 		if (!bpf_map_update_elem(&COUNTS, &key, &init, BPF_NOEXIST))
-			return 0;
+			return;
 		// Before 6.4 the error is a zero-extended int, so re-look-up on any error.
 		v = bpf_map_lookup_elem(&COUNTS, &key);
 		if (!v) {
 			stat_inc(OFF_CPU_STAT_COUNTS_UPDATE_FAILED);
-			return 0;
+			return;
 		}
 	}
 	if (head_ns)
@@ -218,5 +215,17 @@ int BPF_PROG(off_cpu, bool preempt, struct task_struct *prev, struct task_struct
 	if (mid_ns)
 		__sync_fetch_and_add(&v->mid_ns, mid_ns);
 	__sync_fetch_and_add(&v->tail_ns, tail_ns);
+}
+
+/* Record each context switch until stop_at_ns, and count the program's run time. */
+SEC("tp_btf/sched_switch")
+int BPF_PROG(aperf_off_cpu, bool preempt, struct task_struct *prev, struct task_struct *next)
+{
+	__u64 now = bpf_ktime_get_ns();
+
+	if (now > stop_at_ns)
+		return 0;
+	record_switch(ctx, now, preempt, prev, next);
+	add_run_time(now);
 	return 0;
 }

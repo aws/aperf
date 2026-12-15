@@ -225,3 +225,15 @@ echo 100 | sudo tee /sys/bus/event_source/devices/*/perf_event_mux_interval_ms
 \`\`\`
 The setting is not persisted, so it resets to the default after a reboot. Fewer rotations also mean fewer collection windows per counter, so record for at least 600 seconds (\`aperf record -p 600\`) to keep the counter values accurate.
 `;
+
+export const APERF_KERNEL_TIME_INVESTIGATION = `
+### Investigate APerf's kernel time
+Besides the system calls of APerf and its subprocesses, these series are the kernel's work on APerf's behalf while no APerf thread is running:
+* \`perf_mux_hrtimer_handler\` - PMU multiplexing, which rotates the counters every \`perf_event_mux_interval_ms\`.
+* \`perf_swevent_hrtimer\` - taking each cpu-clock profile sample.
+* \`__perf_event_read\` - reading PMU counters on the CPU that counts them, such as for a read from another CPU.
+* \`arm_spe_pmu_irq_handler\` - handling Arm SPE buffer interrupts.
+* \`aperf_bpf_programs\` - the run time of APerf's own BPF programs, which they measure themselves.
+
+The kernel functions are timed with eBPF entry/exit probes, which leave out calls made while an APerf thread is running, since that time is already part of the APerf process CPU time. They include the work of perf events of other tools on the system. \`aperf_bpf_programs\` leaves out the probes' runs at those calls too, but includes off-CPU profiling's runs at APerf's own context switches, part of which is also in the APerf process CPU time.
+`;

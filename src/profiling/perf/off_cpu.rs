@@ -7,7 +7,7 @@
 use crate::data::common::utils::get_sub_process_duration_seconds;
 use crate::data::TimeEnum;
 use crate::data_collection::InitParams;
-use crate::ebpf::preconditions;
+use crate::ebpf::{bpf_run_time, preconditions, program};
 use crate::profiling::perf::clock_ns;
 use crate::PDError;
 use anyhow::Result;
@@ -217,7 +217,7 @@ impl OffCpuProfiler {
     /// Detach, drain the remaining COUNTS entries, close threads still off-CPU, flush the events
     /// file, and return the `OffCpuCapture`.
     pub fn finish(&mut self, init_params: &InitParams) -> Result<OffCpuCapture> {
-        if let Some(prog) = self.ebpf.program_mut("off_cpu") {
+        if let Some(prog) = self.ebpf.program_mut("aperf_off_cpu") {
             if let Ok(prog) = <&mut BtfTracePoint>::try_from(prog) {
                 let _ = prog.unload();
             }
@@ -441,20 +441,17 @@ fn load_program(
         .override_global("epoch_offset_ns", &epoch_offset_ns, true)
         .load(OFF_CPU_BPF)?;
 
-    let prog: &mut BtfTracePoint = ebpf
-        .program_mut("off_cpu")
-        .ok_or_else(|| anyhow::anyhow!("off_cpu program missing from eBPF object"))?
-        .try_into()?;
+    let prog: &mut BtfTracePoint = program(&mut ebpf, "aperf_off_cpu")?.try_into()?;
     prog.load("sched_switch", &btf)?;
+    if let Err(e) = bpf_run_time::register(&mut ebpf, "off_cpu") {
+        debug!("Not counting the run time of off-CPU profiling: {e:#}");
+    }
 
     Ok(ebpf)
 }
 
 fn attach_program(ebpf: &mut aya::Ebpf, run_data_dir: &Path) -> Result<BufWriter<fs::File>> {
-    let prog: &mut BtfTracePoint = ebpf
-        .program_mut("off_cpu")
-        .ok_or_else(|| anyhow::anyhow!("off_cpu program missing from eBPF object"))?
-        .try_into()?;
+    let prog: &mut BtfTracePoint = program(ebpf, "aperf_off_cpu")?.try_into()?;
     prog.attach()?;
     let file = fs::OpenOptions::new()
         .write(true)

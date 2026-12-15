@@ -1,10 +1,11 @@
-use crate::data::common::data_formats::AperfData;
+use crate::data::common::data_formats::{AperfData, TimeSeriesData};
 use crate::data::common::time_series_data_processor::{
     time_series_data_processor_with_sum_aggregate, TimeSeriesDataProcessor,
 };
+use crate::data::processes::Processes;
 use crate::data::{Data, ProcessData, TimeEnum};
 use crate::data_processing::ReportParams;
-use crate::ProcessMetric;
+use crate::{get_data_name_from_type, ProcessMetric};
 use anyhow::{bail, Result};
 use chrono::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -12,12 +13,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use strum::IntoEnumIterator;
 #[cfg(target_os = "linux")]
-use {
-    crate::{data_file_path, get_data_name_from_type},
-    log::error,
-    std::fs,
-    std::path::PathBuf,
-};
+use {crate::data_file_path, log::error, std::fs, std::path::PathBuf};
 
 /// The legacy APerf stat struct for kept Backward compatibility.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -317,14 +313,14 @@ fn spread_sub_process_usages_into_stats(
                 ),
             ] {
                 *stats
-                    .entry(process_metric.to_aperf_stat_metric_name())
+                    .entry(process_metric_name(&process_metric))
                     .or_default()
                     .entry(sub_process_usage.name.clone())
                     .or_default() += cpu_seconds * share;
             }
 
             let peak_rss = stats
-                .entry(ProcessMetric::ResidentSetSizeBytes.to_aperf_stat_metric_name())
+                .entry(process_metric_name(&ProcessMetric::ResidentSetSizeBytes))
                 .or_default()
                 .entry(sub_process_usage.name.clone())
                 .or_default();
@@ -396,16 +392,35 @@ impl ProcessData for AperfStats {
             }
         }
 
-        let mut metric_name_orders: Vec<String> = ProcessMetric::iter()
-            .map(|process_metric| process_metric.to_aperf_stat_metric_name())
-            .collect();
-        metric_name_orders.push("prepare".to_string());
-        metric_name_orders.push("finish".to_string());
-        metric_name_orders.push("aperf".to_string());
-        let time_series_data = time_series_data_processor
-            .get_time_series_data_with_metric_name_order(
-                metric_name_orders.iter().map(String::as_str).collect(),
-            );
+        let mut time_series_data = time_series_data_processor.get_time_series_data();
+        sort_metric_names(&mut time_series_data);
         Ok(AperfData::TimeSeries(time_series_data))
     }
+}
+
+/// The APerf stats metric of a process metric, which the processes data, APerf's subprocesses and
+/// the kernel's work on APerf's behalf add series to.
+pub fn process_metric_name(process_metric: &ProcessMetric) -> String {
+    format!(
+        "{}_{process_metric}",
+        get_data_name_from_type::<Processes>()
+    )
+}
+
+/// Order the metrics as APerf's process metrics, then the aperf, prepare and finish metrics, then
+/// the rest, such as the collection time of each data.
+pub fn sort_metric_names(aperf_stats: &mut TimeSeriesData) {
+    let process_metrics: Vec<String> = ProcessMetric::iter()
+        .map(|process_metric| process_metric_name(&process_metric))
+        .collect();
+    let collection_metrics = ["aperf", "prepare", "finish"];
+    aperf_stats.sorted_metric_names.sort_by_key(|name| {
+        if let Some(index) = process_metrics.iter().position(|metric| metric == name) {
+            (0, index)
+        } else if let Some(index) = collection_metrics.iter().position(|metric| metric == name) {
+            (1, index)
+        } else {
+            (2, 0)
+        }
+    });
 }
