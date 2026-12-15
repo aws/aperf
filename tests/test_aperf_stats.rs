@@ -511,7 +511,7 @@ mod aperf_stats_tests {
             ("repeated", 0.5, 1.5, 1.0, 0.0, 3072.0),
         ];
         let points = sub_process_usage_points(&usages);
-        let user_time = &points["process_user_space_time"];
+        let user_time = &points["processes_user_space_time"];
 
         // The case this exists for: a subprocess that blocked the collector for 40s leaves no stats
         // behind while it runs, so a second's worth of data is created for each second it covered.
@@ -528,7 +528,7 @@ mod aperf_stats_tests {
                 &format!("blocking user CPU at second {second}"),
             );
         }
-        for &(second, value) in &points["process_kernel_space_time"]["blocking"] {
+        for &(second, value) in &points["processes_kernel_space_time"]["blocking"] {
             assert_close(
                 value,
                 0.25,
@@ -567,7 +567,7 @@ mod aperf_stats_tests {
 
         // Peak RSS is a high-water mark rather than something accumulated over the run, so instead
         // of being divided up it is reported in full for every second the run covered.
-        let max_rss = &points["process_resident_set_size_bytes"];
+        let max_rss = &points["processes_resident_set_size_bytes"];
         assert_eq!(
             max_rss["blocking"],
             (1..=40u64)
@@ -611,7 +611,7 @@ mod aperf_stats_tests {
         let AperfData::TimeSeries(time_series_data) = result else {
             panic!("Expected TimeSeries data");
         };
-        let series = time_series_data.metrics["process_user_space_time"]
+        let series = time_series_data.metrics["processes_user_space_time"]
             .series
             .iter()
             .find(|series| series.series_name == "burn")
@@ -742,7 +742,7 @@ mod aperf_stats_tests {
             series_points(
                 &time_series_data,
                 collection_start,
-                "process_user_space_time",
+                "processes_user_space_time",
                 "probe"
             ),
             vec![(1000, 1.0)]
@@ -786,7 +786,7 @@ mod aperf_stats_tests {
             series_points(
                 &time_series_data,
                 collection_start,
-                "process_user_space_time",
+                "processes_user_space_time",
                 "probe"
             ),
             vec![(10_000, 1.0)],

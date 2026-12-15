@@ -27,6 +27,12 @@ fn has_cap(eff: u64, bit: u64) -> bool {
 /// General eBPF prep: verify the capabilities any eBPF load needs and parse kernel BTF, returning
 /// the `Btf` the loader requires. Every eBPF collector calls this first.
 pub fn check_preconditions() -> Result<aya::Btf, String> {
+    check_capabilities()?;
+    aya::Btf::from_sys_fs().map_err(|e| format!("kernel BTF unavailable: {e}"))
+}
+
+/// Verify the capabilities any eBPF load needs.
+pub fn check_capabilities() -> Result<(), String> {
     let root = unistd::geteuid().is_root();
     let eff = cap_eff();
 
@@ -38,8 +44,7 @@ pub fn check_preconditions() -> Result<aya::Btf, String> {
                 .to_string(),
         );
     }
-
-    aya::Btf::from_sys_fs().map_err(|e| format!("kernel BTF unavailable: {e}"))
+    Ok(())
 }
 
 pub fn memlock_hint() -> Option<&'static str> {

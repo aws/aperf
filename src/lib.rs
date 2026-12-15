@@ -185,12 +185,6 @@ pub enum ProcessMetric {
     NumberProcesses,
 }
 
-impl ProcessMetric {
-    fn to_aperf_stat_metric_name(&self) -> String {
-        format!("process_{}", self.to_string())
-    }
-}
-
 #[cfg(target_os = "linux")]
 thread_local! {
     /// The singleton APerf stats to collect APerf performance metrics

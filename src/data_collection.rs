@@ -22,6 +22,7 @@ use {
         signalfd::{SfdFlags, SigSet, SignalFd},
     },
     std::fs::{File, OpenOptions},
+    std::io::Write,
     std::os::unix::io::AsFd,
     std::time,
     timerfd::{SetTimeFlags, TimerFd, TimerState},
@@ -325,7 +326,8 @@ impl DataCollector {
             self.data_name.to_string(),
             operation_name,
             || -> Result<()> {
-                bincode::serialize_into(&mut self.data_file, &self.data)?;
+                let bytes = bincode::serialize(&self.data)?;
+                self.data_file.write_all(&bytes)?;
                 Ok(())
             },
         )?;

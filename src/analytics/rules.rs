@@ -1,3 +1,4 @@
+mod aperf_kernel_times;
 mod aperf_runlog;
 mod aperf_stats;
 mod cpu_utilization;

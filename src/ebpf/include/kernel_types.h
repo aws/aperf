@@ -42,6 +42,11 @@ enum {
 #define PF_KTHREAD 0x00200000
 #define TASK_RUNNING 0x0000
 
+struct bpf_pidns_info {
+	__u32 pid;
+	__u32 tgid;
+};
+
 struct task_struct {
 	unsigned int __state;
 	unsigned int flags;

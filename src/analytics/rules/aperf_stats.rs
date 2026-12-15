@@ -8,7 +8,7 @@ impl AnalyzeData for AperfStats {
         vec![
             time_series_stat_threshold_for_series! {
                 name: "High APerf Userspace CPU Time",
-                metric: "process_user_space_time",
+                metric: "processes_user_space_time",
                 series: "aperf",
                 stat: Stat::Average,
                 comparator: Comparator::Greater,
@@ -18,7 +18,7 @@ impl AnalyzeData for AperfStats {
             },
             time_series_stat_threshold_for_series! {
                 name: "High APerf Kernelspace CPU Time",
-                metric: "process_kernel_space_time",
+                metric: "processes_kernel_space_time",
                 series: "aperf",
                 stat: Stat::Average,
                 comparator: Comparator::Greater,

@@ -1,7 +1,8 @@
 use crate::analytics::{AnalyticalEngine, DataFindings};
+use crate::data::aperf_kernel_times::{AperfKernelTimes, KERNEL_OVERHEAD_METRIC};
 use crate::data::aperf_runlog::AperfRunlog;
-use crate::data::aperf_stats::AperfStats;
-use crate::data::common::data_formats::{AperfData, DataFormat, ProcessedData};
+use crate::data::aperf_stats::{self, AperfStats};
+use crate::data::common::data_formats::{AperfData, DataFormat, ProcessedData, TimeSeriesData};
 use crate::data::common::processed_data_accessor::ProcessedDataAccessor;
 use crate::data::common::time_series_data_processor::{
     TimeSeriesDataAggregateMode, TimeSeriesDataEditor,
@@ -123,10 +124,7 @@ impl DataProcessingEngine {
     /// Logics to be run after all raw data has been processed.
     pub fn post_process_data(&mut self) {
         // Perform the inter-data post-processing logics first.
-        copy_aperf_process_metrics_to_aperf_stats(
-            &mut self.data_processors,
-            &self.per_run_report_params,
-        );
+        copy_series_to_aperf_stats(&mut self.data_processors, &self.per_run_report_params);
 
         // Perform the intra-data logics for each data type.
         for data_processor in self.data_processors.values_mut() {
@@ -138,6 +136,12 @@ impl DataProcessingEngine {
         self.data_processors.keys()
     }
 
+    pub fn has_report_entry(&self, data_name: &str) -> bool {
+        self.data_processors
+            .get(data_name)
+            .is_some_and(|data_processor| data_processor.data.has_report_entry())
+    }
+
     pub fn get_processed_data(&self, data_name: &str) -> Option<&ProcessedData> {
         self.data_processors
             .get(data_name)
@@ -145,99 +149,139 @@ impl DataProcessingEngine {
     }
 }
 
-/// Extract the metric of APerf process and all of its subprocesses from processes data
-/// and add them to the aperf_stats data, to monitor APerf performance in the report.
-fn copy_aperf_process_metrics_to_aperf_stats(
+/// Copy the series that the processes and aperf_kernel_times data add to APerf stats into the
+/// aperf_stats data of each run.
+fn copy_series_to_aperf_stats(
     data_processors: &mut HashMap<String, DataProcessor>,
     per_run_report_params: &HashMap<String, ReportParams>,
 ) {
-    let [Some(processes_data_processor), Some(aperf_stats_data_processor)] = data_processors
-        .get_disjoint_mut([
-            get_data_name_from_type::<Processes>(),
-            get_data_name_from_type::<AperfStats>(),
-        ])
-    else {
+    let aperf_stats_name = get_data_name_from_type::<AperfStats>();
+    let Some(mut aperf_stats_data_processor) = data_processors.remove(aperf_stats_name) else {
         return;
     };
-
-    for (run_name, cur_run_data) in &processes_data_processor.processed_data.runs {
-        let report_params = match per_run_report_params.get(run_name) {
-            Some(report_params) => report_params,
-            None => continue,
-        };
-
-        let cur_run_processes_data = match cur_run_data {
-            AperfData::TimeSeries(time_series_data) => time_series_data,
-            _ => continue,
-        };
-
-        let Some(AperfData::TimeSeries(cur_run_aperf_stats_data)) = aperf_stats_data_processor
-            .processed_data
-            .runs
-            .get_mut(run_name)
+    for (run_name, aperf_stats) in aperf_stats_data_processor.processed_data.runs.iter_mut() {
+        let (AperfData::TimeSeries(aperf_stats), Some(report_params)) =
+            (aperf_stats, per_run_report_params.get(run_name))
         else {
             continue;
         };
+        let run_data = |data_name| match data_processors
+            .get(data_name)?
+            .processed_data
+            .runs
+            .get(run_name)?
+        {
+            AperfData::TimeSeries(run_data) => Some(run_data),
+            _ => None,
+        };
+        let interval_ms = report_params.interval as i64 * 1000;
+        if let Some(processes) = run_data(get_data_name_from_type::<Processes>()) {
+            let copies = processes_stats_series(processes, report_params);
+            copy_series(aperf_stats, processes, interval_ms, copies);
+        }
+        if let Some(kernel_times) = run_data(get_data_name_from_type::<AperfKernelTimes>()) {
+            let copies = aperf_kernel_times_stats_series(kernel_times);
+            copy_series(aperf_stats, kernel_times, interval_ms, copies);
+        }
+        aperf_stats::sort_metric_names(aperf_stats);
+    }
+    data_processors.insert(aperf_stats_name.to_string(), aperf_stats_data_processor);
+}
 
-        // The (processes metric, series, APerf stats metric) names of every APerf process series
-        let mut aperf_process_series = Vec::new();
-        for metric_name in &cur_run_processes_data.sorted_metric_names {
-            let aperf_stats_metric_name = match ProcessMetric::from_str(metric_name) {
-                Ok(process_metric) => {
-                    // Skip metrics that are not too helpful.
-                    match process_metric {
-                        ProcessMetric::NumberProcesses
-                        | ProcessMetric::ResidentSetSize
-                        | ProcessMetric::VirtualMemorySize => continue,
-                        _ => process_metric.to_aperf_stat_metric_name(),
-                    }
-                }
-                Err(_) => continue,
-            };
+/// Copy each source metric and series of `source` in `copies` into its APerf stats metric and
+/// series. Every metric copied into gets a "total" series that sums its series.
+fn copy_series(
+    aperf_stats: &mut TimeSeriesData,
+    source: &TimeSeriesData,
+    interval_ms: i64,
+    copies: Vec<(&str, &str, String, &str)>,
+) {
+    if copies.is_empty() {
+        return;
+    }
+    let mut editor = TimeSeriesDataEditor::new(aperf_stats);
+    editor.start_series_copy(
+        source,
+        interval_ms,
+        TimeSeriesDataAggregateMode::Sum,
+        "total",
+    );
+    // Each copied series goes first, so copy in reverse to keep their order.
+    for (source_metric, source_series, target_metric, target_series) in copies.into_iter().rev() {
+        editor.copy_series(source_metric, source_series, &target_metric, target_series);
+    }
+    editor.finish_series_copy();
+}
 
-            // For every processes metric, locate all series for APerf processes.
-            if let Some(metric) = cur_run_processes_data.metrics.get(metric_name) {
-                for aperf_process_pid in &report_params.aperf_process_pids {
-                    if let Some(series) = metric
-                        .series
-                        .iter()
-                        .find(|s| s.series_name.starts_with(&format!("{aperf_process_pid}_")))
-                    {
-                        aperf_process_series.push((
-                            metric_name,
-                            &series.series_name,
-                            aperf_stats_metric_name.clone(),
-                        ));
-                    }
-                }
+/// The series of the APerf process and all of its subprocesses to copy into APerf stats, to
+/// monitor APerf performance in the report: each source metric and series, and the APerf stats
+/// metric and series to copy it to.
+fn processes_stats_series<'a>(
+    processes_data: &'a TimeSeriesData,
+    report_params: &ReportParams,
+) -> Vec<(&'a str, &'a str, String, &'a str)> {
+    let mut copies = Vec::new();
+    for metric_name in &processes_data.sorted_metric_names {
+        let process_metric = match ProcessMetric::from_str(metric_name) {
+            // Skip metrics that are not too helpful.
+            Ok(
+                ProcessMetric::NumberProcesses
+                | ProcessMetric::ResidentSetSize
+                | ProcessMetric::VirtualMemorySize,
+            )
+            | Err(_) => continue,
+            Ok(process_metric) => process_metric,
+        };
+        let Some(metric) = processes_data.metrics.get(metric_name) else {
+            continue;
+        };
+        for aperf_process_pid in &report_params.aperf_process_pids {
+            let pid_prefix = format!("{aperf_process_pid}_");
+            if let Some(series) = metric
+                .series
+                .iter()
+                .find(|s| s.series_name.starts_with(&pid_prefix))
+            {
+                // Drop pid and only keep the process name as the series name.
+                let process_name = series
+                    .series_name
+                    .split_once('_')
+                    .map_or(series.series_name.as_str(), |(_pid, name)| name);
+                copies.push((
+                    metric_name.as_str(),
+                    series.series_name.as_str(),
+                    aperf_stats::process_metric_name(&process_metric),
+                    process_name,
+                ));
             }
         }
-        if aperf_process_series.is_empty() {
-            continue;
-        }
-
-        // Copy the series into APerf stats metrics, whose "total" series is the sum of all series.
-        let mut editor = TimeSeriesDataEditor::new(cur_run_aperf_stats_data);
-        editor.start_series_copy(
-            cur_run_processes_data,
-            report_params.interval as i64 * 1000,
-            TimeSeriesDataAggregateMode::Sum,
-            "total",
-        );
-        for (metric_name, series_name, aperf_stats_metric_name) in &aperf_process_series {
-            // Drop pid and only keep the process name as the series name.
-            let process_name = series_name
-                .split_once('_')
-                .map_or(series_name.as_str(), |(_pid, process_name)| process_name);
-            editor.copy_series(
-                metric_name,
-                series_name,
-                aperf_stats_metric_name,
-                process_name,
-            );
-        }
-        editor.finish_series_copy();
     }
+    copies
+}
+
+/// The kernel overhead series, of the kernel functions and APerf's BPF programs, to copy into
+/// APerf stats, where they add to APerf's kernel space time as the kernel's work on APerf's behalf:
+/// each source metric and series, and the APerf stats metric and series to copy it to.
+fn aperf_kernel_times_stats_series(
+    kernel_times_data: &TimeSeriesData,
+) -> Vec<(&str, &str, String, &str)> {
+    let Some(kernel_overhead) = kernel_times_data.metrics.get(KERNEL_OVERHEAD_METRIC) else {
+        return Vec::new();
+    };
+    let target_metric_name = aperf_stats::process_metric_name(&ProcessMetric::KernelSpaceTime);
+    kernel_overhead
+        .series
+        .iter()
+        .filter(|series| !series.is_aggregate)
+        .map(|series| {
+            (
+                KERNEL_OVERHEAD_METRIC,
+                series.series_name.as_str(),
+                target_metric_name.clone(),
+                series.series_name.as_str(),
+            )
+        })
+        .collect()
 }
 
 pub struct DataProcessor {
@@ -463,6 +507,7 @@ mod tests {
     use crate::data::common::data_formats::{
         GraphData, GraphGroup, ProfilingData, Series, TimeSeriesData, TimeSeriesMetric,
     };
+    use crate::data::processes::Processes;
 
     /// A metric named `name` with one series per `(series_name, values)`. `value_range` is
     /// derived from the min/max across all series values.
@@ -643,7 +688,7 @@ mod tests {
         let mut data_processors =
             make_aperf_metric_processors(&[&aperf_series, &subprocess_series, "999_other"]);
 
-        copy_aperf_process_metrics_to_aperf_stats(
+        copy_series_to_aperf_stats(
             &mut data_processors,
             &params_with_pids(vec![APERF_PID, SUB_PROCESS_PID]),
         );
@@ -651,7 +696,7 @@ mod tests {
         let ts = aperf_stats_result(&data_processors);
         let copied = ts
             .metrics
-            .get("process_user_space_time")
+            .get("processes_user_space_time")
             .expect("aperf process metric should be copied into aperf_stats");
         // The two copied APerf process series, plus the recreated "total" aggregate series
         // (the unrelated process series is not copied).
@@ -678,7 +723,7 @@ mod tests {
         // Inserted at the front, ahead of the pre-existing "aperf" metric.
         assert_eq!(
             ts.sorted_metric_names,
-            vec!["process_user_space_time", "aperf"]
+            vec!["processes_user_space_time", "aperf"]
         );
     }
 
@@ -688,10 +733,7 @@ mod tests {
         let aperf_series = format!("{APERF_PID}_aperf");
         let mut data_processors = make_aperf_metric_processors(&[&aperf_series, "999_other"]);
 
-        copy_aperf_process_metrics_to_aperf_stats(
-            &mut data_processors,
-            &params_with_pids(Vec::new()),
-        );
+        copy_series_to_aperf_stats(&mut data_processors, &params_with_pids(Vec::new()));
 
         assert_eq!(
             aperf_stats_result(&data_processors).sorted_metric_names,
@@ -704,10 +746,7 @@ mod tests {
         // PID is known, but the processes data has no series for it (e.g. aperf filtered out).
         let mut data_processors = make_aperf_metric_processors(&["999_other"]);
 
-        copy_aperf_process_metrics_to_aperf_stats(
-            &mut data_processors,
-            &params_with_pids(vec![APERF_PID]),
-        );
+        copy_series_to_aperf_stats(&mut data_processors, &params_with_pids(vec![APERF_PID]));
 
         assert_eq!(
             aperf_stats_result(&data_processors).sorted_metric_names,
@@ -757,14 +796,11 @@ mod tests {
         let mut data_processors =
             make_aperf_metric_processors_at(vec![1000, 1550], &[5.0, 7.0], vec![0, 1300, 1850]);
 
-        copy_aperf_process_metrics_to_aperf_stats(
-            &mut data_processors,
-            &params_with_pids(vec![APERF_PID]),
-        );
+        copy_series_to_aperf_stats(&mut data_processors, &params_with_pids(vec![APERF_PID]));
 
         let ts = aperf_stats_result(&data_processors);
         assert_eq!(ts.timestamps, vec![0, 1300, 1850]);
-        let aperf = ts.metrics["process_user_space_time"]
+        let aperf = ts.metrics["processes_user_space_time"]
             .series
             .iter()
             .find(|series| series.series_name == "aperf")
@@ -783,9 +819,101 @@ mod tests {
             let mut params = params_with_pids(vec![APERF_PID]);
             params.get_mut("run1").unwrap().interval = interval;
 
-            copy_aperf_process_metrics_to_aperf_stats(&mut data_processors, &params);
+            copy_series_to_aperf_stats(&mut data_processors, &params);
 
             assert_eq!(aperf_stats_result(&data_processors).timestamps, timestamps);
         }
+    }
+
+    /// Add aperf_kernel_times data for "run1", with a 0.5-core kernel overhead series per name in
+    /// `series_names` and their "total", at `timestamps`.
+    fn insert_kernel_overhead(
+        data_processors: &mut HashMap<String, DataProcessor>,
+        series_names: &[&str],
+        timestamps: Vec<i64>,
+    ) {
+        let values = vec![0.5; timestamps.len()];
+        let mut series: Vec<(&str, &[f64])> = series_names
+            .iter()
+            .map(|name| (*name, values.as_slice()))
+            .collect();
+        series.push(("total", &values));
+        let mut metric = make_metric(KERNEL_OVERHEAD_METRIC, &series);
+        metric.series.last_mut().unwrap().is_aggregate = true;
+        let mut ts = make_time_series_data(vec![metric]);
+        ts.timestamps = timestamps;
+        let data_name = get_data_name_from_type::<AperfKernelTimes>();
+        let mut data_processor = DataProcessor::new(
+            data_name,
+            ReportData::AperfKernelTimes(AperfKernelTimes::new()),
+        );
+        data_processor
+            .processed_data
+            .runs
+            .insert("run1".to_string(), AperfData::TimeSeries(ts));
+        data_processors.insert(data_name.to_string(), data_processor);
+    }
+
+    fn series_names(metric: &TimeSeriesMetric) -> Vec<&str> {
+        metric
+            .series
+            .iter()
+            .map(|series| series.series_name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn test_copy_kernel_overhead_series_into_the_aperf_kernel_space_time() {
+        let mut data_processors = make_aperf_metric_processors(&[]);
+        insert_kernel_overhead(
+            &mut data_processors,
+            &["aperf_bpf_programs", "perf_mux_hrtimer_handler"],
+            vec![0, 1000, 2000],
+        );
+
+        copy_series_to_aperf_stats(&mut data_processors, &params_with_pids(Vec::new()));
+
+        let ts = aperf_stats_result(&data_processors);
+        let metric = &ts.metrics["processes_kernel_space_time"];
+        // The source's own "total" is not copied, but recomputed.
+        assert_eq!(
+            series_names(metric),
+            vec!["total", "aperf_bpf_programs", "perf_mux_hrtimer_handler"]
+        );
+        assert_eq!(metric.series[0].values, vec![1.0; 3]);
+    }
+
+    #[test]
+    fn test_copy_kernel_overhead_adds_to_the_aperf_kernel_space_time() {
+        // APerf's kernel space time is at seconds 0 to 3, and the kernel overhead at seconds 0 to 2.
+        let aperf_series = format!("{APERF_PID}_aperf");
+        let mut data_processors = make_aperf_metric_processors(&[]);
+        let processes = make_time_series_data(vec![make_metric(
+            "kernel_space_time",
+            &[(aperf_series.as_str(), &[0.25; 4])],
+        )]);
+        data_processors
+            .get_mut(get_data_name_from_type::<Processes>())
+            .unwrap()
+            .processed_data
+            .runs
+            .insert("run1".to_string(), AperfData::TimeSeries(processes));
+        insert_kernel_overhead(
+            &mut data_processors,
+            &["perf_mux_hrtimer_handler"],
+            vec![0, 1000, 2000],
+        );
+
+        copy_series_to_aperf_stats(&mut data_processors, &params_with_pids(vec![APERF_PID]));
+
+        let ts = aperf_stats_result(&data_processors);
+        assert_eq!(ts.timestamps, vec![0, 1000, 2000, 3000]);
+        let metric = &ts.metrics["processes_kernel_space_time"];
+        assert_eq!(
+            series_names(metric),
+            vec!["total", "perf_mux_hrtimer_handler", "aperf"]
+        );
+        assert_eq!(metric.series[0].values, vec![0.75, 0.75, 0.75, 0.25]);
+        assert_eq!(metric.series[2].values, vec![0.25; 4]);
     }
 }

@@ -1,3 +1,4 @@
+pub mod aperf_kernel_times;
 pub mod aperf_runlog;
 pub mod aperf_stats;
 pub mod common;
@@ -34,6 +35,7 @@ use {
 };
 
 use anyhow::{bail, Result};
+use aperf_kernel_times::{AperfKernelTimes, AperfKernelTimesRaw};
 use aperf_runlog::AperfRunlog;
 use aperf_stats::AperfStats;
 use chrono::prelude::*;
@@ -230,6 +232,14 @@ macro_rules! report_data {
                 }
             }
 
+            pub fn has_report_entry(&self) -> bool {
+                match self {
+                    $(
+                        ReportData::$report_data(ref value) => value.has_report_entry(),
+                    )*
+                }
+            }
+
             pub fn get_raw_data_file(&self, run_data_dir: &PathBuf) -> Result<(File, PathBuf)> {
                 match self {
                     $(
@@ -279,7 +289,8 @@ data!(
     MemallocDataRaw,
     EnaStatRaw,
     EfaStatRaw,
-    MemSettingsRaw
+    MemSettingsRaw,
+    AperfKernelTimesRaw
 );
 
 report_data!(
@@ -303,7 +314,8 @@ report_data!(
     MemallocData,
     EnaStat,
     EfaStat,
-    MemSettings
+    MemSettings,
+    AperfKernelTimes
 );
 
 #[cfg(target_os = "linux")]
@@ -336,6 +348,11 @@ pub trait CollectData {
 pub trait ProcessData {
     fn compatible_filenames(&self) -> Vec<&str> {
         vec![]
+    }
+
+    /// Whether the processed data is written into the report for a page of its own.
+    fn has_report_entry(&self) -> bool {
+        true
     }
 
     fn process_raw_data(

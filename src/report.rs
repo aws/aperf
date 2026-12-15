@@ -535,6 +535,9 @@ fn generate_report_files(runs_info: RunsInfo) {
 
     info!("Writing processed data into report");
     for data_name in data_processing_engine.all_data_names() {
+        if !data_processing_engine.has_report_entry(data_name) {
+            continue;
+        }
         let processed_data = match data_processing_engine.get_processed_data(data_name) {
             Some(processed_data) => processed_data,
             None => continue,

@@ -7,7 +7,10 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 #[cfg(target_os = "linux")]
-use {crate::data::common::PMU_DEVICES_DIR, anyhow::Context, log::debug};
+use {
+    crate::data::common::PMU_DEVICES_DIR, anyhow::Context, log::debug,
+    std::os::unix::fs::MetadataExt,
+};
 
 use crate::data::common::data_formats::{Graph, GraphData};
 use crate::data_collection::InitParams;
@@ -280,6 +283,40 @@ pub fn read_virtual_file<P: AsRef<Path>>(path: P) -> Result<String> {
 pub fn read_open_virtual_file(file: &mut File) -> Result<String> {
     file.seek(SeekFrom::Start(0))?;
     read_virtual_file_from_current_position(file)
+}
+
+/// Whether the kernel moves hardirq time out of the interrupted task into /proc/stat irq.
+#[cfg(target_os = "linux")]
+pub fn hardirq_time_accounted() -> bool {
+    read_virtual_file("/proc/stat")
+        .ok()
+        .and_then(|stat| {
+            stat.lines()
+                .next()?
+                .split_whitespace()
+                .nth(6)?
+                .parse::<u64>()
+                .ok()
+        })
+        .is_some_and(|irq| irq > 0)
+}
+
+/// Inode of the initial PID namespace.
+#[cfg(target_os = "linux")]
+const PID_NS_INIT_INO: u64 = 0xEFFF_FFFC;
+
+/// This process's tgid, and the device and inode of its PID namespace, or 0s for the initial
+/// namespace, in the form `bpf_get_ns_current_pid_tgid` takes.
+#[cfg(target_os = "linux")]
+pub fn own_tgid_and_pidns() -> Result<(u32, u64, u64)> {
+    let tgid = std::process::id();
+    let pidns = fs::metadata("/proc/self/ns/pid").context("reading the PID namespace")?;
+    if pidns.ino() == PID_NS_INIT_INO {
+        return Ok((tgid, 0, 0));
+    }
+    let dev = pidns.dev();
+    let pidns_dev = u64::from(libc::major(dev)) << 20 | u64::from(libc::minor(dev));
+    Ok((tgid, pidns_dev, pidns.ino()))
 }
 
 /// Check the current fd limit and raise it if the number of required fd is larger.

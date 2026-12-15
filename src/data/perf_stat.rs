@@ -274,7 +274,7 @@ impl PmuConfig {
         // Each group (one for every metric) also takes one fd.
         // Add some buffers to the expected fd requirement.
         let num_required_fds =
-            50 + cpu_ids.len() * (num_counters_per_cpu + metric_expressions.len());
+            100 + cpu_ids.len() * (num_counters_per_cpu + metric_expressions.len());
         debug!(
             "Require {num_required_fds} fds for the collection of {} PMU metrics over {} CPUs.",
             metric_expressions.len(),
@@ -370,7 +370,7 @@ impl PmuConfig {
         let num_counters_per_cpu = self.events.len();
 
         // Add some buffers to the expected fd requirement.
-        let num_required_fds = 50 + cpu_ids.len() * num_counters_per_cpu;
+        let num_required_fds = 100 + cpu_ids.len() * num_counters_per_cpu;
         debug!(
             "Require {num_required_fds} fds for the collection of {} PMU eventd over {} CPUs.",
             self.events.len(),

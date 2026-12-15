@@ -86,7 +86,7 @@ The table below follows the report's navigation panel, which shows each data typ
 | `java_profile`            | Java Profiling       | JVM profile data (enabled through the `--profile-java` option and the [async-profiler](https://github.com/async-profiler/async-profiler/tree/master) binary) |
 | `hotline`                 | Hotline              | Memory and branch predictor hot spot detection (needs to be [built with the Hotline feature](#building-with-hotline) and run on metal instance only)                                   |
 | **APerf Execution**       |                      |                                                                                                                                                              |
-| `aperf_stats`             | APerf Stats          | Wallclock time of each data's collection and child processes' resource usages                                                                                |
+| `aperf_stats`             | APerf Stats          | Aperf and child processes' resource usages, including cpu and wall clock times.                                                                                |
 | `aperf_runlog`            | APerf Logs           | The log messages of APerf's execution                                                                                                                        |
 
 ## Detailed Usages
