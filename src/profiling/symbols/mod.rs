@@ -3,6 +3,7 @@
 use crate::profiling::FrameType;
 use std::cell::OnceCell;
 
+mod debug_files;
 mod elf_build_ids;
 mod elf_symbols;
 mod jit_symbols;
@@ -12,6 +13,7 @@ pub mod symbol_resolver;
 mod vdso_symbols;
 
 pub const VDSO_ELF_FILE_PATH: &str = "[vdso]";
+pub const DEBUG_FILE_DIR: &str = "/usr/lib/debug";
 
 /// A single entry in the symbol table, indicating that all addresses within
 /// [addr, addr + size) should be resolved to name.
