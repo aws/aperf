@@ -16,6 +16,22 @@ This guide explains how to run APerf on Amazon EKS (Elastic Kubernetes Service) 
 
 You can install `kubectl-aperf` as a kubectl plugin to run it as `kubectl aperf`. This is the recommended approach for regular use.
 
+### Option 1: Install with Krew
+
+If you use [Krew](https://krew.sigs.k8s.io/), the kubectl plugin manager, install the plugin from the Krew index:
+
+```bash
+kubectl krew install aperf
+```
+
+To update to the latest release:
+
+```bash
+kubectl krew upgrade aperf
+```
+
+### Option 2: Install manually
+
 Download the `kubectl-aperf` script and install it to your PATH:
 
 ```bash
@@ -23,7 +39,7 @@ sudo cp kubectl-aperf /usr/local/bin/
 sudo chmod +x /usr/local/bin/kubectl-aperf
 ```
 
-Verify the installation:
+Verify the installation with either option:
 
 ```bash
 kubectl plugin list

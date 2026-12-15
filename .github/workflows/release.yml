@@ -113,6 +113,12 @@ jobs:
           file: ./kubectl-aperf-${{ github.ref_name }}.tar.gz
           tag: ${{ github.ref }}
           asset_name: kubectl-aperf-${{ github.ref_name }}.tar.gz
+      # Open a PR in kubernetes-sigs/krew-index for the new version. The bot
+      # reads .krew.yaml and downloads the tarball uploaded above. It fails on
+      # prereleases, so skip them.
+      - name: Update new version in krew-index
+        if: ${{ !github.event.release.prerelease }}
+        uses: rajatjindal/krew-release-bot@c970b8a8f6dbc2f2285a26e3ae160903b87002c3 # v0.0.51
 
       # Attach rpm and deb packages to the release
       - name: Upload x86_64 rpm
