@@ -1,5 +1,6 @@
 import { Button, HelpPanel, Link, List, StatusIndicator } from "@cloudscape-design/components";
 import { DATA_DESCRIPTIONS } from "../../definitions/data-descriptions";
+import { APERF_GITHUB_URL } from "../../definitions/constants";
 import React from "react";
 import { useReportState } from "../ReportStateProvider";
 import { DataType } from "../../definitions/types";
@@ -52,7 +53,7 @@ export function ReportHelpPanel() {
         <div>
           <HelpfulLinks dataType={helpPanelDataType} fieldKey={helpPanelFieldKey} />
           <h4>Need help with the metrics?</h4>
-          <Link external href={"https://github.com/aws/aperf/issues"}>
+          <Link external href={`${APERF_GITHUB_URL}/issues`}>
             Raise a GitHub issue
           </Link>
         </div>

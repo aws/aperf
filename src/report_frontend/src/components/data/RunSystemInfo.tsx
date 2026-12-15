@@ -7,6 +7,28 @@ import { DataUnavailableBox } from "./StatusBoxes";
 
 const SYSTEM_INFO_ITEMS_CACHE = new Map<string, KeyValuePairsProps.Item[]>();
 
+const SYSTEM_INFO_KEY_ORDER = [
+  "Instance Type",
+  "CPUs",
+  "System Name",
+  "OS Version",
+  "Kernel Version",
+  "Region",
+  "Instance ID",
+  "AMI ID",
+  "Hostname",
+  "Local Hostname",
+  "Page Size",
+  "Perf Event Mux Interval",
+  "Collection Start",
+  "Collection End",
+];
+
+function getSortRank(label: string): number {
+  const rank = SYSTEM_INFO_KEY_ORDER.indexOf(label);
+  return rank == -1 ? SYSTEM_INFO_KEY_ORDER.length : rank;
+}
+
 export function RunHeader(props: { runName: string }) {
   return (
     <Popover position={"top"} size={"large"} content={<RunSystemInfo runName={props.runName} />}>
@@ -34,9 +56,11 @@ export function RunSystemInfo(props: { runName: string }) {
         value: curRunSystemInfo[systemInfoKey],
       });
     }
-    keyValueItems.sort((a: KeyValuePairsProps.Pair, b: KeyValuePairsProps.Pair) =>
-      (a.label as string).localeCompare(b.label as string),
-    );
+    keyValueItems.sort((a: KeyValuePairsProps.Pair, b: KeyValuePairsProps.Pair) => {
+      const labelA = a.label as string;
+      const labelB = b.label as string;
+      return getSortRank(labelA) - getSortRank(labelB) || labelA.localeCompare(labelB);
+    });
     SYSTEM_INFO_ITEMS_CACHE.set(props.runName, keyValueItems);
   }
 

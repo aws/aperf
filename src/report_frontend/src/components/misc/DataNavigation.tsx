@@ -1,11 +1,12 @@
 import React from "react";
-import { SideNavigation, SideNavigationProps, Box, Link } from "@cloudscape-design/components";
-import { APERF_SERVICE_NAME } from "../../definitions/constants";
+import { SideNavigation, SideNavigationProps, Link } from "@cloudscape-design/components";
+import { APERF_GITHUB_URL, APERF_SERVICE_NAME } from "../../definitions/constants";
 import { NAVIGATION_SECTIONS, NavigationSection, VERSION_INFO } from "../../definitions/data-config";
 import { DataType } from "../../definitions/types";
 import { useReportState } from "../ReportStateProvider";
 import { extractDataTypeFromFragment } from "../../utils/utils";
 import { DATA_DESCRIPTIONS } from "../../definitions/data-descriptions";
+import APERF_LOGO from "../../../public/APerf.png";
 
 /**
  * A helper function to recursively parse a navigation section configuration into the props
@@ -52,38 +53,38 @@ export default function () {
     items.push({ type: "divider" });
   });
 
-  items.push({ type: "link", text: "GitHub Repository", href: "https://github.com/aws/aperf", external: true });
+  items.push({ type: "link", text: "GitHub Repository", href: APERF_GITHUB_URL, external: true });
   items.push({
     type: "link",
     text: "Leave us your feedback",
-    href: "https://github.com/aws/aperf/discussions/329",
+    href: `${APERF_GITHUB_URL}/discussions/329`,
     external: true,
   });
-  items.push({ type: "divider" });
+  const version = `v${VERSION_INFO.version}`;
+  const gitSha = VERSION_INFO.git_sha;
+  // Builds without git metadata (e.g. from a release's source archive) have no commit to link to
+  const isCommitSha = /^[0-9a-f]{7,40}$/i.test(gitSha);
+  items.push({
+    type: "link",
+    text: isCommitSha ? `${version} (${gitSha})` : version,
+    href: isCommitSha ? `${APERF_GITHUB_URL}/commit/${gitSha}` : `${APERF_GITHUB_URL}/releases/tag/${version}`,
+    external: true,
+  });
 
   return (
-    <>
-      <SideNavigation
-        header={{
-          href: "",
-          text: APERF_SERVICE_NAME,
-        }}
-        items={items}
-        onFollow={(event) => {
-          setSearchKey("");
-          const dataType = extractDataTypeFromFragment(event.detail.href);
-          if (dataType) setDataComponent(dataType);
-          else setDataComponent("systeminfo");
-        }}
-      />
-      <Box color="text-body-secondary" padding={{ left: "xl" }}>
-        <strong>Version Info</strong>
-        <br />
-        Cargo Version: {VERSION_INFO.version}
-        <br />
-        Git SHA: {VERSION_INFO.git_sha.substring(0, 8)}
-      </Box>
-    </>
+    <SideNavigation
+      header={{
+        href: "",
+        logo: { src: APERF_LOGO, alt: APERF_SERVICE_NAME },
+      }}
+      items={items}
+      onFollow={(event) => {
+        setSearchKey("");
+        const dataType = extractDataTypeFromFragment(event.detail.href);
+        if (dataType) setDataComponent(dataType);
+        else setDataComponent("systeminfo");
+      }}
+    />
   );
 }
 

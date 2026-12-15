@@ -34,6 +34,10 @@ module.exports = (env) => {
           test: /\.ico$/,
           loader: "file-loader",
         },
+        {
+          test: /\.png$/,
+          type: "asset/inline",
+        },
       ],
     },
     output: {

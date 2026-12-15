@@ -33,6 +33,7 @@ mod aperf_stats_tests {
             report_dir: PathBuf::new(),
             run_name: String::new(),
             collection_start: None,
+            collection_end: None,
             interval: 1,
             pmu_counter_mode: String::new(),
             aperf_process_pids: vec![4242],

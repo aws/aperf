@@ -27,6 +27,8 @@ pub struct ReportParams {
     pub report_dir: PathBuf,
     /// Wall-clock start of `collect_data_serial`, which APerf stats are spread into seconds from.
     pub collection_start: Option<TimeEnum>,
+    /// Wall-clock end of `collect_data_serial`.
+    pub collection_end: Option<TimeEnum>,
     /// The collection interval in seconds, 1 if the run has no metadata.
     pub interval: u64,
     /// Whether the collection of PMU counters is "grouped" or "ungrouped". An empty \
@@ -49,6 +51,7 @@ impl ReportParams {
             tmp_dir: PathBuf::new(),
             report_dir: PathBuf::new(),
             collection_start: None,
+            collection_end: None,
             interval: 1,
             pmu_counter_mode: String::new(),
             aperf_process_pids: Vec::new(),
