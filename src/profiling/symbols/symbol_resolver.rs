@@ -4,11 +4,12 @@ use crate::profiling::symbols::jit_symbols::JitSymbols;
 use crate::profiling::symbols::kernel_symbols::KernelSymbols;
 use crate::profiling::symbols::mmap_resolver::MmapResolver;
 use crate::profiling::symbols::vdso_symbols::read_vdso_elf_data;
-use crate::profiling::symbols::{Symbol, VDSO_ELF_FILE_PATH};
+use crate::profiling::symbols::{Symbol, DEBUG_FILE_DIR, VDSO_ELF_FILE_PATH};
 use crate::profiling::FrameType;
 use log::{debug, error, warn};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::path::Path;
 
 #[derive(Default)]
 pub struct SymbolResolver {
@@ -198,12 +199,6 @@ impl SymbolResolver {
     }
 
     fn resolve_by_elf_symbols(&mut self, pid: i32, addr: u64) -> Symbol {
-        let mut frame_type = if pid < 0 {
-            FrameType::Kernel
-        } else {
-            FrameType::default()
-        };
-
         let mmap_entry = if pid < 0 {
             self.mmap_resolver.resolve_kernel_addr(addr)
         } else {
@@ -218,6 +213,11 @@ impl SymbolResolver {
                 } else {
                     None
                 };
+                let frame_type = if pid < 0 {
+                    FrameType::Kernel
+                } else {
+                    FrameType::default()
+                };
                 return Symbol {
                     name: String::new(),
                     resolved: false,
@@ -226,18 +226,25 @@ impl SymbolResolver {
                 };
             }
         };
-        if elf_file_path == VDSO_ELF_FILE_PATH {
-            frame_type = FrameType::Vdso;
-        }
+        self.resolve_file_offset(pid, elf_file_path, file_offset)
+    }
+
+    /// Resolve a file offset in an ELF file to its symbol.
+    fn resolve_file_offset(&mut self, pid: i32, elf_file_path: String, file_offset: u64) -> Symbol {
+        let frame_type = if elf_file_path == VDSO_ELF_FILE_PATH {
+            FrameType::Vdso
+        } else if pid < 0 {
+            FrameType::Kernel
+        } else {
+            FrameType::default()
+        };
 
         self.lazy_load_elf_file(pid, &elf_file_path);
 
         let symbol_name = self
             .elf_symbol_tables
             .get(&elf_file_path)
-            .map_or(None, |elf_symbol_table| {
-                elf_symbol_table.resolve(file_offset)
-            });
+            .and_then(|elf_symbol_table| elf_symbol_table.resolve(file_offset));
         let resolved = symbol_name.is_some();
 
         Symbol {
@@ -315,16 +322,20 @@ impl SymbolResolver {
         if let Some(elf_data) = load_elf_file_data() {
             self.elf_symbol_tables.insert(
                 elf_file_path.to_string(),
-                ElfSymbols::from_elf_data(&elf_data, self.support_leaf_caller_recovery)
-                    .unwrap_or_else(|error| {
-                        debug!(
-                            "Failed to build ELF symbol table for file {elf_file_path}: {:?}",
-                            error
-                        );
-                        // Still insert a dummy symbol table in case it could not be built, so that
-                        // the resolver does not attempt to keep rebuilding the symbol table.
-                        ElfSymbols::default()
-                    }),
+                ElfSymbols::from_elf_data(
+                    &elf_data,
+                    self.support_leaf_caller_recovery,
+                    Path::new(DEBUG_FILE_DIR),
+                )
+                .unwrap_or_else(|error| {
+                    debug!(
+                        "Failed to build ELF symbol table for file {elf_file_path}: {:?}",
+                        error
+                    );
+                    // Still insert a dummy symbol table in case it could not be built, so that
+                    // the resolver does not attempt to keep rebuilding the symbol table.
+                    ElfSymbols::default()
+                }),
             );
         } else {
             // Same reasoning as above - we only attempt to build the tables once.

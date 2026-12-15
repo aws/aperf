@@ -1,13 +1,16 @@
+use crate::profiling::symbols::debug_files::find_debug_file;
 use crate::profiling::symbols::demangle_symbol;
 use crate::profiling::symbols::{
     prefer_second_symbol, resolve_symbol, RawSymbol, SymbolTableEntry,
 };
 use anyhow::Result;
+use log::debug;
 use object::{
     read::elf::SectionHeader, Architecture, Object, ObjectKind, ObjectSection, ObjectSegment,
-    ObjectSymbol, SymbolIterator, SymbolKind, SymbolScope, SymbolSection,
+    ObjectSymbol, ReadRef, SectionIndex, SymbolIterator, SymbolKind, SymbolScope, SymbolSection,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 /// A single entry in the ELF file's program header table, indicating a segment
 /// from [file_offset, file_offset + size) will be loaded at p_vaddr.
@@ -49,7 +52,8 @@ struct CfiRuleTableEntry {
 /// Store all symbols retrieved from an ELF file to resolve a file offset.
 #[derive(Default)]
 pub struct ElfSymbols {
-    /// All symbols in the ELF file's .symtab and .dynsyms sections, sorted by p_vaddr for fast lookup.
+    /// All symbols, sorted by p_vaddr for fast lookup. They come from the ELF file's .symtab or
+    /// .gnu_debugdata (or its debug file's .symtab if it has neither), .dynsym, and PLT.
     symbol_table: Vec<SymbolTableEntry>,
     /// All load segments in the ELF file's program header, used to convert a file_offset into p_vaddr.
     load_segments: Vec<LoadSegment>,
@@ -60,8 +64,13 @@ pub struct ElfSymbols {
 }
 
 impl ElfSymbols {
-    /// Parse the contents of an ELF file and build the symbol table.
-    pub fn from_elf_data(elf_data: &[u8], support_leaf_frame_recovery: bool) -> Result<Self> {
+    /// Parse the contents of an ELF file and build the symbol table. If the ELF file has no symbols
+    /// of its own, use its debug file under `debug_file_dir`.
+    pub fn from_elf_data(
+        elf_data: &[u8],
+        support_leaf_frame_recovery: bool,
+        debug_file_dir: &Path,
+    ) -> Result<Self> {
         let elf_obj = object::File::parse(elf_data)?;
         let is_dyn = elf_obj.kind() == ObjectKind::Dynamic;
 
@@ -100,13 +109,16 @@ impl ElfSymbols {
         let mut raw_symbols: Vec<RawSymbol> = Vec::new();
         let mut symtab_index_name_map: HashMap<usize, &str> = HashMap::new();
         let mut dynsym_index_name_map: HashMap<usize, &str> = HashMap::new();
+        let elf_text_and_data_sections = text_and_data_sections(&elf_obj);
         collect_raw_symbols(
+            &elf_text_and_data_sections,
             elf_obj.symbols(),
             &mut raw_symbols,
             &mut symtab_index_name_map,
             plt_address_range,
         );
         collect_raw_symbols(
+            &elf_text_and_data_sections,
             elf_obj.dynamic_symbols(),
             &mut raw_symbols,
             &mut dynsym_index_name_map,
@@ -130,11 +142,35 @@ impl ElfSymbols {
             .and_then(|data| object::File::parse(data as &[u8]).ok());
         if let Some(ref mini_elf) = mini_elf_obj {
             collect_raw_symbols(
+                &text_and_data_sections(mini_elf),
                 mini_elf.symbols(),
                 &mut raw_symbols,
                 &mut symtab_index_name_map,
                 plt_address_range,
             );
+        }
+        let has_symtab = elf_obj.symbol_table().is_some() || mini_elf_obj.is_some();
+        if !has_symtab {
+            if let Some(debug_file) = elf_obj
+                .build_id()
+                .ok()
+                .flatten()
+                .and_then(|build_id| find_debug_file(build_id, debug_file_dir))
+            {
+                match object::File::parse(&debug_file) {
+                    Ok(debug_obj) => collect_raw_symbols(
+                        &text_and_data_sections(&debug_obj),
+                        debug_obj.symbols(),
+                        &mut raw_symbols,
+                        // a throwaway index map, so parse_plt never sees the debug file's indices
+                        &mut HashMap::new(),
+                        plt_address_range,
+                    ),
+                    Err(error) => {
+                        debug!("Ignoring a debug file that could not be parsed: {error}")
+                    }
+                }
+            }
         }
         let mut symbol_table = process_raw_symbols(raw_symbols);
 
@@ -262,10 +298,11 @@ impl ElfSymbols {
 /// into RawSymbol and fill raw_symbols, which will be later processed to deduplicate symbols with the same
 /// address and create the final symbol table. Also map every symbol name to index in symbol_index_name_map,
 /// which is needed to populate the PLT symbol table.
-fn collect_raw_symbols<'a>(
-    symbol_iterator: SymbolIterator<'a, 'a>,
+fn collect_raw_symbols<'data, R: ReadRef<'data>>(
+    text_and_data_sections: &HashSet<SectionIndex>,
+    symbol_iterator: SymbolIterator<'data, '_, R>,
     raw_symbols: &mut Vec<RawSymbol>,
-    symbol_index_name_map: &mut HashMap<usize, &'a str>,
+    symbol_index_name_map: &mut HashMap<usize, &'data str>,
     plt_address_range: (u64, u64),
 ) {
     for sym in symbol_iterator {
@@ -280,7 +317,9 @@ fn collect_raw_symbols<'a>(
         //   accept if elf_sym__is_function()  -- STT_FUNC / STT_GNU_IFUNC
         //   accept if elf_sym__is_object()    -- STT_OBJECT
         //   accept if elf_sym__is_label()     -- STT_NOTYPE with a proper name
-        //                                       (not SHN_UNDEF / SHN_ABS)
+        //                                       (not SHN_UNDEF / SHN_ABS), in a section
+        //                                       whose name contains "text" or "data"
+        //                                       (elf_sec__filter)
         // The `object` crate maps these to:
         //   SymbolKind::Text    <- STT_FUNC / STT_GNU_IFUNC
         //   SymbolKind::Data    <- STT_OBJECT / STT_COMMON
@@ -289,8 +328,11 @@ fn collect_raw_symbols<'a>(
         // See https://github.com/torvalds/linux/blob/master/tools/perf/util/symbol-elf.c
         let is_function_symbol = sym.kind() == SymbolKind::Text;
         let is_object_symbol = sym.kind() == SymbolKind::Data;
-        let is_label_symbol =
-            sym.kind() == SymbolKind::Unknown && sym.section() != SymbolSection::Absolute;
+        let is_label_symbol = sym.kind() == SymbolKind::Unknown
+            && sym.section() != SymbolSection::Absolute
+            && sym
+                .section_index()
+                .is_some_and(|index| text_and_data_sections.contains(&index));
         if symbol_name.is_empty()
             || sym.address() == 0
             || sym.section() == SymbolSection::Undefined
@@ -347,6 +389,22 @@ fn process_raw_symbols(mut raw_symbols: Vec<RawSymbol>) -> Vec<SymbolTableEntry>
     }
 
     symbol_table
+}
+
+/// Indices of the ELF file's sections whose name contains "text" or "data" (perf's
+/// `elf_sec__filter`).
+fn text_and_data_sections<'data, R: ReadRef<'data>>(
+    elf_obj: &object::File<'data, R>,
+) -> HashSet<SectionIndex> {
+    elf_obj
+        .sections()
+        .filter(|section| {
+            section
+                .name()
+                .is_ok_and(|name| name.contains("text") || name.contains("data"))
+        })
+        .map(|section| section.index())
+        .collect()
 }
 
 // =================================== .plt and .plt.sec section ===================================
@@ -653,5 +711,142 @@ fn collect_cfi_rules<'a, S>(
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    const SOURCE: &str = "
+#include <stdio.h>
+__attribute__((noinline, used)) static int local_fn(int x) { puts(\"local\"); return x + 1; }
+__attribute__((noinline, used)) int exported_fn(int x) { return local_fn(x) * 2; }
+int main(int argc, char **argv) { return exported_fn(argc); }
+";
+    const BUILD_ID: &str = "0123456789abcdef0123456789abcdef01234567";
+    const OTHER_BUILD_ID: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+    /// Runs a tool. Panics if the tool is missing or fails.
+    fn run(program: &str, args: &[&str]) {
+        assert!(
+            Command::new(program).args(args).status().unwrap().success(),
+            "{program} {args:?} failed"
+        );
+    }
+
+    /// Compiles `SOURCE` into a binary whose build-id is `build_id`. Returns the unstripped binary,
+    /// the stripped binary, and the debug file.
+    fn build(dir: &Path, build_id: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = dir.join(build_id);
+        fs::create_dir_all(&dir).unwrap();
+        let [source, unstripped, stripped, debug] =
+            ["prog.c", "prog", "prog.stripped", "prog.debug"].map(|name| dir.join(name));
+        fs::write(&source, SOURCE).unwrap();
+        let [source_str, unstripped_str, stripped_str, debug_str] =
+            [&source, &unstripped, &stripped, &debug].map(|path| path.to_str().unwrap());
+        let build_id_flag = format!("-Wl,--build-id=0x{build_id}");
+        run(
+            "cc",
+            &[
+                "-g",
+                "-O1",
+                &build_id_flag,
+                "-o",
+                unstripped_str,
+                source_str,
+            ],
+        );
+        run("objcopy", &["--only-keep-debug", unstripped_str, debug_str]);
+        run("objcopy", &["--strip-all", unstripped_str, stripped_str]);
+        (unstripped, stripped, debug)
+    }
+
+    /// The symbol table that `from_elf_data` builds for `binary`, as (addr, size, name).
+    fn table(binary: &Path, debug_file_dir: &Path) -> Vec<(u64, u64, String)> {
+        let data = fs::read(binary).unwrap();
+        ElfSymbols::from_elf_data(&data, false, debug_file_dir)
+            .unwrap()
+            .symbol_table
+            .into_iter()
+            .map(|entry| (entry.addr, entry.size, entry.name))
+            .collect()
+    }
+
+    /// Copies `debug_file` to its build-id path under `debug_file_dir`.
+    fn place(debug_file: &Path, debug_file_dir: &Path, build_id: &str) {
+        let path = debug_file_dir
+            .join(".build-id")
+            .join(&build_id[..2])
+            .join(format!("{}.debug", &build_id[2..]));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(debug_file, path).unwrap();
+    }
+
+    #[test]
+    fn test_debug_file_used_only_with_matching_build_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let debug_file_dir = dir.path().join("debug");
+        let (unstripped, stripped, debug) = build(dir.path(), BUILD_ID);
+        let (_, _, other_debug) = build(dir.path(), OTHER_BUILD_ID);
+        let unstripped_table = table(&unstripped, &debug_file_dir);
+        let stripped_table = table(&stripped, &debug_file_dir);
+        assert_ne!(stripped_table, unstripped_table);
+
+        place(&other_debug, &debug_file_dir, BUILD_ID);
+        assert_eq!(table(&stripped, &debug_file_dir), stripped_table);
+
+        place(&debug, &debug_file_dir, BUILD_ID);
+        assert_eq!(table(&stripped, &debug_file_dir), unstripped_table);
+    }
+
+    #[test]
+    fn test_debug_file_unused_with_own_symtab() {
+        let dir = tempfile::tempdir().unwrap();
+        let debug_file_dir = dir.path().join("debug");
+        let (unstripped, _, debug) = build(dir.path(), BUILD_ID);
+        let unstripped_table = table(&unstripped, &debug_file_dir);
+
+        // the debug file with its functions renamed: if the debug file were used, the longer renamed
+        // names would win the dedup and change the table
+        let renamed = dir.path().join("renamed.debug");
+        run(
+            "objcopy",
+            &[
+                "--redefine-sym=local_fn=local_fn_renamed",
+                "--redefine-sym=exported_fn=exported_fn_renamed",
+                debug.to_str().unwrap(),
+                renamed.to_str().unwrap(),
+            ],
+        );
+        place(&renamed, &debug_file_dir, BUILD_ID);
+        assert_eq!(table(&unstripped, &debug_file_dir), unstripped_table);
+    }
+
+    #[test]
+    fn test_label_outside_text_and_data_sections_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (unstripped, _, _) = build(dir.path(), BUILD_ID);
+
+        // 2 bytes in, so neither label is at address 0 (skipped) or a function's start
+        let labeled = dir.path().join("labeled");
+        run(
+            "objcopy",
+            &[
+                "--add-symbol=ignored_label=.comment:0x2,local",
+                "--add-symbol=kept_label=.text:0x2,local",
+                unstripped.to_str().unwrap(),
+                labeled.to_str().unwrap(),
+            ],
+        );
+        let names: Vec<String> = table(&labeled, &dir.path().join("debug"))
+            .into_iter()
+            .map(|(_, _, name)| name)
+            .collect();
+        assert!(names.contains(&"kept_label".to_string()));
+        assert!(!names.contains(&"ignored_label".to_string()));
     }
 }
