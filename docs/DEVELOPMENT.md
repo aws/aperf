@@ -39,8 +39,9 @@ Below are instructions for adding or updating an analytical rule:
 When users are browsing through the collected data, they can view the information about a specific data (e.g. metric) through the help panel. When adding a new data type, it is always recommended to add descriptions of the included data, to help users better understand how the data could impact performance.
 
 Below are the instructions for adding or updating a data description:
-1. Every data type has its own object mapped to the data name in the `DATA_DESCRIPTIONS` object in [src/report_frontend/src/definitions/data-descriptions.ts](../src/report_frontend/src/definitions/data-descriptions.ts). For a new data type, add a new entry.
-2. Within a data type's object,
+1. Every data type has its own file in [src/report_frontend/src/definitions/data-descriptions](../src/report_frontend/src/definitions/data-descriptions), named after the data name with `_` replaced by `-` (e.g. `kernel-config.ts` for `kernel_config`). The file exports one `DataDescription` constant named `<DATA_NAME>_DATA_DESCRIPTION` (e.g. `KERNEL_CONFIG_DATA_DESCRIPTION`), which stores everything about the data type.
+2. All constants are mapped to their data names in the `DATA_DESCRIPTIONS` object in [src/report_frontend/src/definitions/data-descriptions.ts](../src/report_frontend/src/definitions/data-descriptions.ts), which also defines the `DataDescription` type. For a new data type, create its file and constant, then import the constant there and add an entry for it.
+3. Within a data type's constant,
    * `readableName`: the human-readable name of the data type and acts as its title in the report.
    * `summary`: the description of the data type on a high level, including which part of performance it covers, how it is collected, and how to understand all the data/graphs within. The summary will be shown in the help panel when user clicks the info button by the data page's header.
    * `defaultUnit`: (for time-series data only) the unit to be used by all the metric graphs, unless a specific metric has its own unit defined (see below).
@@ -50,5 +51,5 @@ Below are the instructions for adding or updating a data description:
      * `description`: detailed information of this data, such as what the metric means, how it affects performance, and how to improve its value. **It is preferable to include as many details as possible**, so that users can learn the best about the data. The description will be shown in the data's help panel body.
      * `unit`: (for time-series data only) defines the unit to be used by the metric graph - it overrides the data type's `defaultUnit`.
      * `desired`: (for time-series data only) defines whether the values in the metric graph should be higher or lower to achieve a better performance. It is converted into a warning message in the data's help panel, and it also decides the color-coding of the report's statistical analysis.
-     * `optimizations`: the list of optimization guides in markdown source to be rendered in the help panel. All guides are created in [src/report_frontend/src/definitions/optimization-guides.ts](src/report_frontend/src/definitions/optimization-guides.ts).
+     * `optimization`: the list of optimization guides in markdown source to be rendered in the help panel. All guides are created in [src/report_frontend/src/definitions/data-descriptions/optimization-guides.ts](../src/report_frontend/src/definitions/data-descriptions/optimization-guides.ts), and a data type's file imports the ones it uses.
      * `helpfulLinks`: the list of additional helpful links that extend the data type's default helpful links.

@@ -6,6 +6,10 @@ import {
 } from "./optimization-guides";
 import { HUGE_PAGE_SIZES_KB } from "./mem-settings";
 
+/**
+ * Descriptions of the per-size HugeTLB pool counters that the meminfo collector appends from
+ * /sys/kernel/mm/hugepages/hugepages-<size>kB.
+ */
 function perSizeHugetlbPoolFieldDescriptions(): DataDescription["fieldDescriptions"] {
   const fieldDescriptions: DataDescription["fieldDescriptions"] = {};
   for (const sizeKb of HUGE_PAGE_SIZES_KB) {
