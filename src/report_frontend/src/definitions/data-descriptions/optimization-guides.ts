@@ -7,7 +7,9 @@ To find out which part in code is consuming more CPU time, you can perform [on-c
 * For Java code, we recommend installing [async-profiler](https://github.com/async-profiler/async-profiler) and profile through APerf's \`--profile-java\` option, which provides richer data; Otherwise, ensure that the JVM is run with \`-XX:+PreserveFramePointer -agentpath:/usr/lib64/libperf-jvmti.so\`.
 * For NodeJS code, verify that it is started with \`--perf-basic-prof\`. 
 #### Lower-than-expected CPU utilization
-Multiple factors, including lock contention, IO Bottlenecks, and OS scheduler issues, can lead to low CPU utilization. To find call stacks that are putting threads to sleep via the OS, you can perform [off-cpu profiling](https://aws.github.io/graviton/perfrunbook/debug_code_perf.html#off-cpu-profiling).
+Threads being blocked due to lock contention, IO Bottlenecks, or OS scheduler issues can cause low CPU utilization. To find call stacks that are putting threads to sleep via the OS, you can perform off-cpu profiling. The profiling data is available in APerf as the \`off_cpu\` profiler of Perf Profiling if you used the \`--profile --profile-off-cpu\` options during recording. Its counts are microseconds spent blocked. To make sure the flamegraphs are correctly collected:
+* Off-CPU profiling loads an eBPF program, which needs a kernel with BTF (\`/sys/kernel/btf/vmlinux\`) and root, or the \`CAP_BPF\` and \`CAP_PERFMON\` capabilities.
+* The stacks need the same \`kernel.kptr_restrict\`, frame pointer, and JVM or NodeJS settings as on-cpu profiling above.
 `;
 
 export const IOWAIT_TIME_OPTIMIZATION = `
