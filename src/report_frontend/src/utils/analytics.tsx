@@ -78,7 +78,7 @@ export interface StatisticalFinding {
   readonly stat: Stat;
   /**
    * Sign of the finding: -1 (negative / worse than base), 1 (positive / better than base),
-   * or 0 (neutral), based on the desired direction set in data-descriptions.ts.
+   * or 0 (neutral), based on the desired direction set in each data type's DataDescription.
    */
   readonly baseScore: number;
   /**

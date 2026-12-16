@@ -9,22 +9,22 @@ impl AnalyzeData for AperfStats {
             time_series_stat_threshold_for_series! {
                 name: "High APerf Userspace CPU Time",
                 metric: "processes_user_space_time",
-                series: "aperf",
+                series: "total",
                 stat: Stat::Average,
                 comparator: Comparator::Greater,
                 threshold: 0.01,
                 score: Score::Concerning,
-                message: "APerf consumed higher-than-expected userspace CPU time during its collection, and it might impacted the performance of the application undertest.",
+                message: "APerf consumed high userspace CPU time during its collection, and it might impacted the performance of the application undertest.",
             },
             time_series_stat_threshold_for_series! {
                 name: "High APerf Kernelspace CPU Time",
                 metric: "processes_kernel_space_time",
-                series: "aperf",
+                series: "total",
                 stat: Stat::Average,
                 comparator: Comparator::Greater,
                 threshold: 0.04,
                 score: Score::Concerning,
-                message: "APerf consumed higher-than-expected kernelspace CPU time during its collection, and it might impacted the performance of the application undertest.",
+                message: "APerf consumed high kernelspace CPU time during its collection, and it might impacted the performance of the application undertest.",
             },
         ]
     }
