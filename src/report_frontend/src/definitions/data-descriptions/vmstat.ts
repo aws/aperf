@@ -2,6 +2,10 @@ import type { DataDescription } from "../data-descriptions";
 import { DIRTY_WRITEBACK_INVESTIGATION, MEMORY_COMPACTION_INVESTIGATION } from "./optimization-guides";
 import { HUGE_PAGE_SIZES_KB } from "./mem-settings";
 
+/**
+ * Descriptions of the per-size transparent huge page counters that the vmstat collector appends from
+ * /sys/kernel/mm/transparent_hugepage/hugepages-<size>kB/stats.
+ */
 function perSizeThpStatsFieldDescriptions(): DataDescription["fieldDescriptions"] {
   const fieldDescriptions: DataDescription["fieldDescriptions"] = {};
   for (const sizeKb of HUGE_PAGE_SIZES_KB) {
