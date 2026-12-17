@@ -31,7 +31,7 @@ export const PERF_STAT_DATA_DESCRIPTION: DataDescription = {
     "data-tlb-tw-pki": {
       readableName: "Data TLB Table Walk per Thousand Instructions",
       description:
-        "Translation Lookaside Buffer (TLB) table walks for data accesses per thousand instructions. It is triggered upon a cache miss in the data TLB to translate virtual addresses in a load/store instruction into physical ones, and multiple traversals in the OS-build page table were required to find the correct physical address. It can lead to much higher latency for some memory accesses.",
+        "Translation Lookaside Buffer (TLB) table walks for data accesses per thousand instructions. It is triggered upon a cache miss in the data TLB to translate virtual addresses in a load/store instruction into physical ones, and multiple traversals in the OS-built page table were required to find the correct physical address. It can lead to much higher latency for some memory accesses.",
       desired: "lower",
       optimization: [TLB_MISS_OPTIMIZATION],
       helpfulLinks: [
@@ -105,20 +105,6 @@ export const PERF_STAT_DATA_DESCRIPTION: DataDescription = {
         "https://aws.github.io/graviton/perfrunbook/debug_hw_perf.html#drill-down-back-end-stalls",
       ],
     },
-    "data-rd-tlb-tw-pki": {
-      readableName: "Data Read TLB Table Walk per Thousand Instructions",
-      description:
-        "Translation Lookaside Buffer table walks for data read operations per thousand instructions. It is triggered upon a cache miss in the data TLB to translate virtual addresses in a load instruction into physical ones, and multiple traversals in the OS-build page table were required to find the correct physical address. Higher values indicate memory management overhead for read accesses.",
-      desired: "lower",
-      optimization: [TLB_MISS_OPTIMIZATION],
-    },
-    "data-st-tlb-tw-pki": {
-      readableName: "Data Store TLB Table Walk per Thousand Instructions",
-      description:
-        "Translation Lookaside Buffer table walks for data store operations per thousand instructions. It is triggered upon a cache miss in the data TLB to translate virtual addresses in a store instruction into physical ones, and multiple traversals in the OS-build page table were required to find the correct physical address. Higher values indicate memory management overhead for write accesses.",
-      desired: "lower",
-      optimization: [TLB_MISS_OPTIMIZATION],
-    },
     "inst-l1-mpki": {
       readableName: "Instruction L1 Cache Misses per Thousand Instructions",
       description:
@@ -144,17 +130,10 @@ export const PERF_STAT_DATA_DESCRIPTION: DataDescription = {
     "turbo-ratio": {
       readableName: "Turbo Ratio",
       description:
-        "Ratio of the core clock cycles actually elapsed to the cycles that would have elapsed at the processor's nominal (base) frequency, for the time the core was not halted. A value of 1.0 means the core ran at its nominal frequency, and x86 cores commonly boost up to about 1.5. Multiply by the nominal frequency of the instance type to obtain the absolute frequency in GHz. This matters when comparing metrics such as IPC across instance types, since a core that boosts higher completes more work per unit of time even at the same IPC.",
+        "Ratio of the core clock cycles actually elapsed to the cycles that would have elapsed at the processor's nominal (base) frequency, for the time the core was not halted. A value of 1.0 means the core ran at its nominal frequency, and x86 cores commonly boost up to about 1.5. Multiply by the nominal frequency of the instance type to obtain the absolute frequency in GHz. This matters when comparing metrics such as IPC across instance types, since a core that boosts higher completes more work per unit of time even at the same or lower IPC.",
       desired: "depends",
       unit: "Ratio",
       helpfulLinks: ["https://aws.amazon.com/ec2/instance-types/"],
-    },
-    "data-rd-tlb-mpki": {
-      readableName: "Data Read TLB Misses per Thousand Instructions",
-      description:
-        "Translation Lookaside Buffer misses for data read operations per thousand instructions indicating memory access patterns for read operations.",
-      desired: "lower",
-      optimization: [TLB_MISS_OPTIMIZATION],
     },
     "l2-mpki": {
       readableName: "L2 Cache Misses per Thousand Instructions",
@@ -165,12 +144,6 @@ export const PERF_STAT_DATA_DESCRIPTION: DataDescription = {
         "https://developer.arm.com/documentation/109530/0100/Metrics-by-metric-group-in-Neoverse-N3/L2-Cache-Effectiveness-metrics-for-Neoverse-N3?lang=en#md550-l2_cache_effectiveness_mg__l2_cache_mpki_m_L2_Cache_Effectiveness",
         "https://aws.github.io/graviton/perfrunbook/debug_hw_perf.html#drill-down-back-end-stalls",
       ],
-    },
-    "data-st-tlb-mpki": {
-      readableName: "Data Store TLB Misses per Thousand Instructions",
-      description: "Number of Translation Lookaside Buffer misses for data store operations per thousand instructions.",
-      desired: "lower",
-      optimization: [TLB_MISS_OPTIMIZATION],
     },
     "stall-backend-pkc": {
       readableName: "Backend Stall per Thousand Cycles",
@@ -197,7 +170,7 @@ export const PERF_STAT_DATA_DESCRIPTION: DataDescription = {
     "strex-spec-pki": {
       readableName: "Store Exclusive per Thousand Instructions",
       description:
-        "The number of store exclusive operations that have been speculatively executed per thousand instructions. STREX is an old-style atomic instruction and part of the load-store pair. It is less efficient than the newer LSE instructions, which perform atomic operations with a single instruction and hardware managed atomicity. For workloads that involve heavy lock contentions, switching to LSE instructions could lead to significant performance improvement.",
+        "The number of store exclusive operations that have been speculatively executed per thousand instructions. STREX is an old-style atomic instruction and part of a load-exclusive/store-conditional pair. It is less efficient than the newer LSE instructions, which perform atomic operations with a single instruction and hardware managed atomicity. For workloads that involve heavy lock contentions, switching to LSE instructions could lead to significant performance improvement.",
       desired: "lower",
       optimization: [LSE_OPTIMIZATION],
       helpfulLinks: [
