@@ -112,7 +112,7 @@ export const LSE_OPTIMIZATION = `
 ### Enable Large-System Extensions (LSE)
 For faster atomic operations, the compiler needs to generate LSE instructions instead of load/store exclusives (if the processor supports it). The below two GCC flags should be used:
 * \`-march=armv8.2-a\` enables all instructions supported by the corresponding ARM processor. Find all possible values and more instructions for the \`-march\` flag [here](https://gcc.gnu.org/onlinedocs/gcc/AArch64-Options.html#index-march).
-* \`-mno-outline-atomics\` enables calls to out-of-line helpers to implement atomic operations and uses the LSE instructions if they are available.
+* \`-mno-outline-atomics\` disables calls to out-of-line helpers and instead inlines atomic operations using LSE instructions if the target arch supports them. This decreases overhead, but breaks compatibility with older Arm cores, such as Graviton1. Use with \`-march=arvm8.2-a\` (or higher).
 For natively-built Rust binary, can use \`export RUSTFLAGS="-Ctarget-features=+lse"\` for code that runs on all ARM platforms with LSE supports. 
 `;
 
