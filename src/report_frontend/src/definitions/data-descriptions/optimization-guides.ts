@@ -40,7 +40,7 @@ Currently, APerf only supports memory allocation profiling for Java applications
 
 export const INSTRUCTION_FOOTPRINT_OPTIMIZATION = `
 ### Optimizations for large instruction footprint:
-* For C/C++ applications, use compiler options \`-flto\` and \`-Os\`, or look into [Feedback Directed Optimization](https://gcc.gnu.org/wiki/AutoFDO/Tutorial).
+* For C/C++ applications, use compiler options \`-flto\` and \`-Os\`, or look into [GCC Feedback Directed Optimization](https://gcc.gnu.org/wiki/AutoFDO/Tutorial) or [LLVM Feedback Directed Optimization](https://aaupov.github.io/blog/2023/07/09/pgo).
 * For Java applications, JVM flags can be used to reduce instruction footprint caused by the JIT compiler
     1. Experiment with setting \`-XX:+TieredCompilation\` for faster start-up time and better code optimization.
     1. Start with setting \`-XX:ReservedCodeCacheSize=64M -XX:InitialCodeCacheSize=64M\` and then tune the sizes. Messages like \`code cache full\` indicate that the cache size needs to be increased.
@@ -96,6 +96,7 @@ Frontend stalls are commonly due to inefficient instruction fetching, caused by 
 * \`inst-tlb-mpki\`
 * \`inst-tlb-tw-pki\`
 * \`code-sparsity\`
+Consider using [BOLT](https://github.com/llvm/llvm-project/tree/main/bolt) to improve code layout of your binaries.
 `;
 
 export const CPU_BACKEND_STALLS_INVESTIGATION = `
