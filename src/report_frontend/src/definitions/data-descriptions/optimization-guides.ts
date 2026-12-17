@@ -14,7 +14,15 @@ Threads being blocked due to lock contention, IO Bottlenecks, or OS scheduler is
 
 export const IOWAIT_TIME_OPTIMIZATION = `
 ### Optimizations for high iowait time
-High iowait time indicates a bottleneck in disk operations. If the host uses EBS, provision volumes with more IOPs ([optimization guide](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ebs-optimized.html)), or consider migrating to instance types with local storage (e.g. the "d." instances).
+High iowait time on idle CPUs can indicate a bottleneck in disk operations. To confirm it, check each device in Disk Stats, where every value is the change over one collection interval:
+* **Time with I/O In Progress** (\`time_in_progress\`) close to the interval (1000 ms at the default 1 s interval) means the device always had I/O outstanding. NVMe and EBS devices serve many requests in parallel, so this alone does not mean the device is saturated.
+* **Weighted Time In Progress** (\`weighted_time_in_progress\`) divided by the interval is the average number of requests queued or in flight. A queue that grows while throughput stays flat means requests are waiting.
+* **Time Spent Reading** (\`time_reading\`) divided by **Read Operations** (\`reads\`) is the average read latency, and **Time Spent Writing** (\`time_writing\`) divided by **Write Operations** (\`writes\`) the average write latency. Latency that rises with load points to a device limit.
+* **Read Operations** plus **Write Operations** is the IOPS, and **Sectors Read** (\`sectors_read\`) plus **Sectors Written** (\`sectors_written\`) times 512 bytes is the throughput. Values that stay flat at the volume's provisioned IOPS or throughput, or at the instance's EBS limits, mean the limit is reached.
+
+To deep dive further and find which code waits for I/O, record with \`--profile --profile-off-cpu\` and look in the off_cpu profiler of Perf Profiling for stacks under io_schedule, where tasks sleep while their time counts as iowait. Unlike iowait, these waits show up even when the CPUs are busy.
+
+If the host uses EBS, provision volumes with more IOPs ([optimization guide](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ebs-optimized.html)), or consider migrating to instance types with local storage (e.g. the "d." instances).
 `;
 
 export const NETWORK_USAGE_INVESTIGATION = `
@@ -27,7 +35,7 @@ If the network throughput is not as expected, below are some steps to investigat
     * \`conntrack_allowance_exceeded\`
     * \`linklocal_allowance_exceeded\`
     * \`pps_allowance_exceeded\`
-    
+
     If hitting ENA throttles, provision a larger instance to get more bandwidth if possible. IO bottlenecks tend to mask any CPU performance gains.
 `;
 
