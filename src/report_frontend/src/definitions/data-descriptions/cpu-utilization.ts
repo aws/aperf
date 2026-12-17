@@ -27,13 +27,15 @@ export const CPU_UTILIZATION_DATA_DESCRIPTION: DataDescription = {
     },
     iowait: {
       readableName: "CPU I/O Wait Time",
-      description: "Percentage of CPU time spent waiting for I/O operations to complete.",
+      description:
+        "Percentage of CPU time spent idle while a task waits for I/O operations to complete. Check Disk Stats to confirm an I/O bottleneck.",
       desired: "lower",
       optimization: [IOWAIT_TIME_OPTIMIZATION],
     },
     irq: {
       readableName: "Hardware Interrupt Time",
-      description: "Percentage of CPU time spent servicing hardware interrupts.",
+      description:
+        "Percentage of CPU time spent servicing hardware interrupts. It is only measured if the kernel is built with CONFIG_IRQ_TIME_ACCOUNTING (see Kernel Config), otherwise it is always zero.",
       desired: "lower",
     },
     nice: {
@@ -43,12 +45,14 @@ export const CPU_UTILIZATION_DATA_DESCRIPTION: DataDescription = {
     },
     softirq: {
       readableName: "Software Interrupt Time",
-      description: "Percentage of CPU time spent servicing software interrupts.",
+      description:
+        "Percentage of CPU time spent servicing software interrupts. It is only measured exactly if the kernel is built with CONFIG_IRQ_TIME_ACCOUNTING (see Kernel Config). Otherwise it is estimated from the timer ticks that land while a software interrupt runs.",
       desired: "lower",
     },
     steal: {
       readableName: "CPU Steal Time",
-      description: "Percentage of CPU time stolen by hypervisor for other tasks.",
+      description:
+        "Percentage of time the vCPU was ready to run but the hypervisor ran something else. It is zero if the hypervisor or kernel does not report steal time.",
       desired: "lower",
     },
     system: {

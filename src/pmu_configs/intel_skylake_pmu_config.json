@@ -16,9 +16,7 @@
     "stall-backend-pkc": "Backend_Stalls / Cycles * 1000",
     "inst-tlb-mpki": "Instruction_TLB / Instructions * 1000",
     "inst-tlb-tw-pki": "Instruction_TLB_TW / Instructions * 1000",
-    "data-tlb-mpki": "Data_TLB / Instructions * 1000",
-    "data-tlb-tw-pki": "Data_TLB_TW / Instructions * 1000",
-    "data-st-tlb-mpki": "Data_ST_TLB / Instructions * 1000",
-    "data-st-tlb-tw-pki": "Data_ST_TLB_TW / Instructions * 1000"
+    "data-tlb-mpki": "(Data_TLB + Data_ST_TLB) / Instructions * 1000",
+    "data-tlb-tw-pki": "(Data_TLB_TW + Data_ST_TLB_TW) / Instructions * 1000"
   }
 }

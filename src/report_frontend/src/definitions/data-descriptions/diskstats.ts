@@ -67,9 +67,11 @@ export const DISKSTATS_DATA_DESCRIPTION: DataDescription = {
     },
     time_in_progress: {
       readableName: "Time with I/O In Progress",
-      description: "Total time with I/O operations in progress in milliseconds.",
+      description:
+        "Total time, in milliseconds, during which the device had at least one I/O operation in progress (iostat's %util). Overlapping requests count once, so on devices that serve requests in parallel, such as SSDs, NVMe and EBS volumes, this value does not show how fast requests complete or whether the device is saturated. To compare disk performance, use the time per operation (Time Spent Reading divided by Read Operations, and the same for writes).",
       unit: "milliseconds",
-      desired: "lower",
+      desired: "depends",
+      helpfulLinks: ["https://man7.org/linux/man-pages/man1/iostat.1.html"],
     },
     time_reading: {
       readableName: "Time Spent Reading",

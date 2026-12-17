@@ -190,6 +190,20 @@ export const MEMINFO_DATA_DESCRIPTION: DataDescription = {
         "Memory that was swapped out but is now back in RAM and still cached in case it needs to be swapped out again.",
       desired: "lower",
     },
+    Zswap: {
+      readableName: "Zswap Pool Size",
+      description:
+        "Size of zswap's compressed memory pool in RAM. For example, if Zswap is 1 GiB and Zswapped is 3 GiB, the pool holds 3 GiB of memory compressed into 1 GiB of RAM (3× compression), saving 2 GiB.",
+      desired: "depends",
+      helpfulLinks: ["https://docs.kernel.org/admin-guide/mm/zswap.html"],
+    },
+    Zswapped: {
+      readableName: "Memory Stored in Zswap",
+      description:
+        "Amount of memory stored in zswap's compressed memory pool, measured before compression. For example, if Zswapped is 3 GiB and Zswap is 1 GiB, the pool holds 3 GiB of memory compressed into 1 GiB of RAM (3× compression), saving 2 GiB.",
+      desired: "depends",
+      helpfulLinks: ["https://docs.kernel.org/admin-guide/mm/zswap.html"],
+    },
     ShmemPmdMapped: {
       readableName: "Shared Memory PMD Mapped",
       description:
