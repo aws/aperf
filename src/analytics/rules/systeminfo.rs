@@ -20,6 +20,12 @@ impl AnalyzeData for SystemInfo {
                 score: Score::Critical,
                 message: "Different amount of CPU resources could result in significant performance discrepancy.",
             },
+            key_value_key_run_comparison! {
+                name: "Page Size Mismatch",
+                key: "Page Size",
+                score: Score::Critical,
+                message: "Memory page sizes between runs are different. Make sure the difference is intended.",
+            },
         ]
     }
 }
