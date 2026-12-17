@@ -18,7 +18,7 @@ impl AnalyzeData for EnaStat {
                 comparator: Comparator::Greater,
                 threshold: 0.0,
                 score: Score::Critical,
-                message: "EFA is queuing or dropping packets due to exceeding the instance's inbound bandwidth allowance.",
+                message: "ENA queued or dropped packets because the instance's aggregate inbound bandwidth exceeded its allowance. Consider a larger instance size within the instance family, which raises this allowance, or scaling horizontally behind a load balancer to distribute the network load.",
             ),
             time_series_data_point_threshold!(
                 name: "Outbound Bandwidth Exceeded Instance Allowance",
@@ -26,7 +26,7 @@ impl AnalyzeData for EnaStat {
                 comparator: Comparator::Greater,
                 threshold: 0.0,
                 score: Score::Critical,
-                message: "EFA is queuing or dropping packets due to exceeding the instance's outbound bandwidth allowance.",
+                message: "ENA queued or dropped packets because the instance's aggregate outbound bandwidth exceeded its allowance. Consider a larger instance size within the instance family, which raises this allowance, or scaling horizontally behind a load balancer to distribute the network load.",
             ),
             time_series_data_point_threshold!(
                 name: "PPS Exceeded Instance Allowance",
@@ -34,7 +34,7 @@ impl AnalyzeData for EnaStat {
                 comparator: Comparator::Greater,
                 threshold: 0.0,
                 score: Score::Critical,
-                message: "EFA is queuing or dropping packets due to exceeding the instance's bidirectional PPS maximum.",
+                message: "ENA queued or dropped packets because the packets per second (PPS) exceeded the instance's allowance. The PPS allowance is enforced separately from the bandwidth allowance and can be exceeded while bandwidth is still under its allowance if the mean packet size is small. Consider a larger instance size within the instance family, which raises this allowance, or scaling horizontally behind a load balancer to distribute the network load.",
             ),
             time_series_data_point_threshold!(
                 name: "Connection Tracking Exceeded Instance Allowance",
@@ -42,7 +42,7 @@ impl AnalyzeData for EnaStat {
                 comparator: Comparator::Greater,
                 threshold: 0.0,
                 score: Score::Critical,
-                message: "EFA is dropping packets because connection tracking exceeded the maximum for the instance and new connections could not be established.",
+                message: "ENA dropped packets because the instance exhausted its tracked session allowance. New sessions fail to establish until the session count drops below the allowance. Consider a larger instance size within the instance family, which raises this allowance, or scaling horizontally behind a load balancer to distribute the network load.",
             ),
             time_series_data_point_threshold!(
                 name: "Link-Local Service Exceeded Instance Allowance",
@@ -50,7 +50,7 @@ impl AnalyzeData for EnaStat {
                 comparator: Comparator::Greater,
                 threshold: 0.0,
                 score: Score::Critical,
-                message: "EFA is dropping packets because the PPS of the traffic to local proxy services exceeded the maximum for the network interface. Consider caching DNS responses locally or reducing the rate of metadata queries.",
+                message: "ENA dropped packets because the PPS to local services, such as the Route 53 DNS Resolver, the Instance Metadata Service and the Amazon Time Sync Service, exceeded its allowance. This allowance is the same on every instance size, and exceeding it often points to a design choice or misconfiguration. Consider caching DNS responses locally, reducing the rate of metadata queries, or using Route 53 Resolver endpoints for hybrid DNS.",
             ),
             time_series_data_point_threshold!(
                 name: "Disabled ENA Express",
