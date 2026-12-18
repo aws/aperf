@@ -269,11 +269,78 @@ impl MultiDataAnalyze for LargeFolioCompactionStallRule {
     }
 }
 
+const LARGE_PAGE_LOW_MEMORY_MESSAGE: &str = "With 64 KiB pages, memory mappings, thread stacks and page cache are allocated in larger units, so a workload can use much more memory than with 4 KiB pages. If memory use is higher than expected, test the workload on a kernel that uses 4 KiB pages; most Arm64 distributions provide one.";
+
+const LARGE_PAGE_SIZE: &str = "65536 bytes";
+/// The limit of the "Low Memory Availability" rule: MemAvailable at or below 10% of MemTotal.
+const LARGE_PAGE_MAX_AVAILABLE_PERCENT: f64 = 10.0;
+
+/// Fires when a run uses 64 KiB pages and its available memory fell to the limit of the
+/// "Low Memory Availability" rule, since the larger pages may be what used the memory.
+pub struct LargePageLowMemoryRule;
+
+impl MultiDataAnalyze for LargePageLowMemoryRule {
+    fn analyze(
+        &self,
+        findings: &mut HashMap<String, DataFindings>,
+        all_processed_data: &HashMap<String, &ProcessedData>,
+        processed_data_accessor: &mut ProcessedDataAccessor,
+    ) {
+        let (Some(systeminfo), Some(meminfo)) = (
+            all_processed_data.get(get_data_name_from_type::<SystemInfo>()),
+            all_processed_data.get(get_data_name_from_type::<MeminfoData>()),
+        ) else {
+            return;
+        };
+
+        for run_name in systeminfo.runs.keys() {
+            if processed_data_accessor.key_value_value_by_key(systeminfo, run_name, "Page Size")
+                != Some(LARGE_PAGE_SIZE)
+            {
+                continue;
+            }
+
+            let (Some(total_stats), Some(available_stats)) = (
+                processed_data_accessor.time_series_metric_stats(meminfo, run_name, "MemTotal"),
+                processed_data_accessor.time_series_metric_stats(meminfo, run_name, "MemAvailable"),
+            ) else {
+                continue;
+            };
+            if total_stats.min <= 0.0 {
+                continue;
+            }
+            let available_percent = available_stats.min / total_stats.min * 100.0;
+            if available_percent > LARGE_PAGE_MAX_AVAILABLE_PERCENT {
+                continue;
+            }
+
+            let desc = format!(
+                "{} uses 64 KiB pages, and its available memory fell to {:.0}% of total memory.",
+                run_name, available_percent
+            );
+            findings
+                .entry(get_data_name_from_type::<MeminfoData>().to_string())
+                .or_default()
+                .insert_finding(
+                    run_name,
+                    "MemAvailable",
+                    AnalyticalFinding::new(
+                        "64 KiB Pages With Low Available Memory".to_string(),
+                        Score::Concerning.as_f64(),
+                        desc,
+                        LARGE_PAGE_LOW_MEMORY_MESSAGE.to_string(),
+                    ),
+                );
+        }
+    }
+}
+
 pub fn get_multi_data_rules() -> Vec<MultiDataAnalyticalRule> {
     vec![
         MultiDataAnalyticalRule::PreemptLazyDetectedRule(PreemptLazyDetectedRule),
         MultiDataAnalyticalRule::LowPerfEventMuxIntervalRule(LowPerfEventMuxIntervalRule),
         MultiDataAnalyticalRule::LargeFolioCompactionStallRule(LargeFolioCompactionStallRule),
+        MultiDataAnalyticalRule::LargePageLowMemoryRule(LargePageLowMemoryRule),
     ]
 }
 
@@ -675,5 +742,130 @@ mod tests {
             );
         }
         assert!(LARGE_FOLIO_COMPACTION_MESSAGE.contains("7.4-rc2"));
+    }
+
+    struct LargePageRun<'a> {
+        name: &'a str,
+        page_size: Option<&'a str>,
+        mem_total: Vec<f64>,
+        mem_available: Vec<f64>,
+    }
+
+    fn large_page_findings(runs: Vec<LargePageRun>) -> HashMap<String, DataFindings> {
+        let si = kv_data(
+            runs.iter()
+                .map(|r| {
+                    (
+                        r.name,
+                        r.page_size.map(|v| ("Page Size", v)).into_iter().collect(),
+                    )
+                })
+                .collect(),
+        );
+        let mut meminfo = ProcessedData::new(get_data_name_from_type::<MeminfoData>().to_string());
+        meminfo.data_format = DataFormat::TimeSeries;
+        for r in &runs {
+            let mut ts = TimeSeriesData {
+                timestamps: (0..r.mem_total.len() as i64).map(|i| i * 1000).collect(),
+                ..Default::default()
+            };
+            for (metric_name, values) in [
+                ("MemTotal", &r.mem_total),
+                ("MemAvailable", &r.mem_available),
+            ] {
+                let mut metric = TimeSeriesMetric::new(metric_name.to_string());
+                metric.series.push(Series {
+                    series_name: "values".to_string(),
+                    values: values.clone(),
+                    is_aggregate: false,
+                });
+                ts.metrics.insert(metric_name.to_string(), metric);
+            }
+            meminfo
+                .runs
+                .insert(r.name.to_string(), AperfData::TimeSeries(ts));
+        }
+        let mut all: HashMap<String, &ProcessedData> = HashMap::new();
+        all.insert(get_data_name_from_type::<SystemInfo>().to_string(), &si);
+        all.insert(
+            get_data_name_from_type::<MeminfoData>().to_string(),
+            &meminfo,
+        );
+        let mut findings = HashMap::new();
+        let mut acc = ProcessedDataAccessor::new();
+        LargePageLowMemoryRule.analyze(&mut findings, &all, &mut acc);
+        findings
+    }
+
+    fn large_page_finding_runs(runs: Vec<LargePageRun>) -> Vec<String> {
+        let mut fired: Vec<String> = large_page_findings(runs)
+            .get(get_data_name_from_type::<MeminfoData>())
+            .map(|f| f.per_run_findings.keys().cloned().collect())
+            .unwrap_or_default();
+        fired.sort();
+        fired
+    }
+
+    fn large_page_run<'a>(
+        name: &'a str,
+        page_size: Option<&'a str>,
+        mem_available: Vec<f64>,
+    ) -> LargePageRun<'a> {
+        LargePageRun {
+            name,
+            page_size,
+            mem_total: vec![100.0; mem_available.len()],
+            mem_available,
+        }
+    }
+
+    #[test]
+    fn triggers_large_page_low_memory() {
+        let run = large_page_run("r1", Some("65536 bytes"), vec![50.0, 8.0, 30.0]);
+        let findings = large_page_findings(vec![run]);
+        let found = &findings[get_data_name_from_type::<MeminfoData>()].per_run_findings["r1"]
+            .findings["MemAvailable"];
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].rule_name, "64 KiB Pages With Low Available Memory");
+        assert_eq!(found[0].score, Score::Concerning.as_f64());
+        assert!(found[0].description.contains("fell to 8% of total memory"));
+    }
+
+    #[test]
+    fn large_page_threshold_is_inclusive() {
+        let at_limit = large_page_run(
+            "r1",
+            Some("65536 bytes"),
+            vec![LARGE_PAGE_MAX_AVAILABLE_PERCENT],
+        );
+        assert_eq!(large_page_finding_runs(vec![at_limit]), vec!["r1"]);
+        let above_limit = large_page_run(
+            "r1",
+            Some("65536 bytes"),
+            vec![LARGE_PAGE_MAX_AVAILABLE_PERCENT + 0.1],
+        );
+        assert!(large_page_finding_runs(vec![above_limit]).is_empty());
+    }
+
+    #[test]
+    fn large_page_finding_goes_to_affected_run_only() {
+        let runs = vec![
+            large_page_run("small_pages", Some("4096 bytes"), vec![5.0]),
+            large_page_run("enough_memory", Some("65536 bytes"), vec![40.0]),
+            large_page_run("no_page_size", None, vec![5.0]),
+            large_page_run("affected", Some("65536 bytes"), vec![5.0]),
+        ];
+        assert_eq!(large_page_finding_runs(runs), vec!["affected"]);
+    }
+
+    #[test]
+    fn skips_large_page_without_meminfo() {
+        let si = kv_data(vec![("r1", vec![("Page Size", "65536 bytes")])]);
+        let mut all: HashMap<String, &ProcessedData> = HashMap::new();
+        all.insert(get_data_name_from_type::<SystemInfo>().to_string(), &si);
+        let mut findings = HashMap::new();
+        let mut acc = ProcessedDataAccessor::new();
+        LargePageLowMemoryRule.analyze(&mut findings, &all, &mut acc);
+        assert!(findings.is_empty());
     }
 }
