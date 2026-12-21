@@ -1,3 +1,4 @@
+use crate::computations::version::Version;
 use log::warn;
 use nix::unistd;
 use std::fs;
@@ -50,8 +51,7 @@ pub fn check_capabilities() -> Result<(), String> {
 pub fn memlock_hint() -> Option<&'static str> {
     let applies = !unistd::geteuid().is_root()
         && !has_cap(cap_eff(), CAP_SYS_RESOURCE)
-        && aya::util::KernelVersion::current()
-            .is_ok_and(|version| version < aya::util::KernelVersion::new(5, 11, 0));
+        && !Version::current_kernel().at_least("5.11");
     applies.then_some(
         "kernels before 5.11 charge eBPF maps and programs to RLIMIT_MEMLOCK: run as root, grant CAP_SYS_RESOURCE, or raise the memlock limit",
     )

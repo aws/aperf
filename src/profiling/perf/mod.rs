@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
 pub mod off_cpu;
+pub mod on_cpu;
 pub mod parser;
 
 use crate::profiling::symbols::Symbol;
