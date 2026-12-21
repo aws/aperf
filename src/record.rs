@@ -7,6 +7,7 @@ use crate::data::common::utils::{get_core_perf_event_mux_interval_ms, parse_cpu_
 use crate::data::java_profile::JavaProfile;
 use crate::data_collection::DataCollectionEngine;
 use crate::data_collection::InitParams;
+use crate::ebpf::preconditions;
 use crate::no_tar_gz_file_name;
 use crate::{get_data_name_from_type, UNGROUPED_PMU_MODE};
 use anyhow::bail;
@@ -260,6 +261,8 @@ pub fn record(record: &Record, tmp_dir: &Path, runlog: &Path) -> Result<()> {
     }
     init_params.collect_off_cpu = record.profile_off_cpu;
     init_params.save_profile_events = record.save_profile_events;
+
+    init_params.ebpf_enabled = preconditions::has_ebpf_permission();
 
     if let Err(e) = fs::create_dir(&run_data_dir) {
         panic!(

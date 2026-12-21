@@ -10,19 +10,17 @@ use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use {
     crate::data::common::common_raw_data::TimeSeriesDataBuilder, crate::data::CollectData,
-    crate::data_collection::InitParams, crate::ebpf::bpf_run_time,
-    crate::ebpf::irq_time::IrqTimeProbes, crate::PDError,
+    crate::data_collection::InitParams, crate::ebpf::irq_time::IrqTimeProbes,
+    crate::ebpf::program_run_time_ns, crate::PDError,
 };
 
 /// Metric of the kernel's work on APerf's behalf outside the APerf process, in cores.
 pub const KERNEL_OVERHEAD_METRIC: &str = "kernel_overhead";
+/// Prefix of the kernel overhead series of each of APerf's eBPF programs' run time.
+pub const BPF_PROGRAM_SERIES_PREFIX: &str = "aperf_bpf_";
 
-/// Raw data components of the timed kernel functions and of APerf's BPF objects.
 const FUNCTION_COMPONENT: &str = "fn";
-const BPF_COMPONENT: &str = "bpf";
-
-/// Series of the kernel overhead metric of APerf's BPF programs' run time.
-pub const BPF_PROGRAMS_SERIES: &str = "aperf_bpf_programs";
+const BPF_TIME_COMPONENT: &str = "bpf";
 
 /// Time that kernel functions running in interrupt context, and APerf's BPF programs, have run
 /// since they were attached or loaded. It is reported as the kernel overhead in APerf stats.
@@ -49,6 +47,14 @@ impl AperfKernelTimesRaw {
 #[cfg(target_os = "linux")]
 impl CollectData for AperfKernelTimesRaw {
     fn prepare_data_collector(&mut self, init_params: &InitParams) -> Result<()> {
+        if !init_params.ebpf_enabled {
+            return Err(PDError::IgnoredDataPreparationError(
+                "cannot time kernel functions (eBPF collection disabled), APerf self reported utilization may be incorrect"
+                    .to_string(),
+            )
+            .into());
+        }
+
         let functions = IrqTimeProbes::new()
             .map_err(|e| {
                 PDError::IgnoredDataPreparationError(format!(
@@ -59,6 +65,7 @@ impl CollectData for AperfKernelTimesRaw {
             .attach("perf_swevent_hrtimer")
             .attach_with_kprobe_fallback("__perf_event_read")
             .attach_with_kprobe_fallback("arm_spe_pmu_irq_handler");
+
         // Off-CPU profiling registers its BPF run time later, so keep collecting it.
         if functions.is_empty() && !init_params.collect_off_cpu {
             return Err(PDError::IgnoredDataPreparationError(
@@ -67,6 +74,7 @@ impl CollectData for AperfKernelTimesRaw {
             )
             .into());
         }
+
         self.functions = Some(functions);
         Ok(())
     }
@@ -80,8 +88,8 @@ impl CollectData for AperfKernelTimesRaw {
                 builder.add_metric_line(&name, &ns.to_string());
             }
         }
-        builder.add_component_line(BPF_COMPONENT);
-        for (name, ns) in bpf_run_time::run_time_ns() {
+        builder.add_component_line(BPF_TIME_COMPONENT);
+        for (name, ns) in program_run_time_ns() {
             builder.add_metric_line(&name, &ns.to_string());
         }
         self.data = builder.get_data();
@@ -126,7 +134,6 @@ impl ProcessData for AperfKernelTimes {
                 _ => panic!("Invalid Data type in raw file"),
             };
             time_series_data_processor.proceed_to_time(raw_value.time);
-            let mut bpf_program_ns = None;
             for (name, ns_by_component) in parse_common_raw_time_series_data(&raw_value.data) {
                 for (component, ns) in ns_by_component {
                     match component.as_str() {
@@ -137,19 +144,18 @@ impl ProcessData for AperfKernelTimes {
                                 ns / NS_PER_SECOND,
                             );
                         }
-                        BPF_COMPONENT => *bpf_program_ns.get_or_insert(0.0) += ns,
+                        BPF_TIME_COMPONENT => {
+                            time_series_data_processor.add_accumulative_data_point(
+                                KERNEL_OVERHEAD_METRIC,
+                                &format!("{BPF_PROGRAM_SERIES_PREFIX}{name}"),
+                                ns / NS_PER_SECOND,
+                            );
+                        }
                         _ => warn!(
                             "Skipping {name} of unknown aperf_kernel_times component {component}"
                         ),
                     }
                 }
-            }
-            if let Some(bpf_program_ns) = bpf_program_ns {
-                time_series_data_processor.add_accumulative_data_point(
-                    KERNEL_OVERHEAD_METRIC,
-                    BPF_PROGRAMS_SERIES,
-                    bpf_program_ns / NS_PER_SECOND,
-                );
             }
         }
 

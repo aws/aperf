@@ -375,6 +375,8 @@ pub struct InitParams {
     /// Whether to collect off-CPU profiling data via eBPF alongside the on-CPU perf profile.
     #[serde(default)]
     pub collect_off_cpu: bool,
+    /// Whether the run has the permission to collect eBPF data.
+    pub ebpf_enabled: bool,
     pub hotline_frequency: u32,
     pub num_to_report: u32,
     /// Wall-clock start of `collect_data_serial`. `None` for archives
@@ -427,6 +429,7 @@ impl InitParams {
             perf_frequency: 99,
             save_profile_events: false,
             collect_off_cpu: false,
+            ebpf_enabled: false,
             hotline_frequency: 1000,
             num_to_report: 5000,
             collection_start: None,

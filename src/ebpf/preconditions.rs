@@ -1,5 +1,5 @@
 use crate::computations::version::Version;
-use log::warn;
+use log::{info, warn};
 use nix::unistd;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -25,27 +25,19 @@ fn has_cap(eff: u64, bit: u64) -> bool {
     (eff >> bit) & 1 == 1
 }
 
-/// General eBPF prep: verify the capabilities any eBPF load needs and parse kernel BTF, returning
-/// the `Btf` the loader requires. Every eBPF collector calls this first.
-pub fn check_preconditions() -> Result<aya::Btf, String> {
-    check_capabilities()?;
-    aya::Btf::from_sys_fs().map_err(|e| format!("kernel BTF unavailable: {e}"))
-}
-
-/// Verify the capabilities any eBPF load needs.
-pub fn check_capabilities() -> Result<(), String> {
-    let root = unistd::geteuid().is_root();
+/// Whether this process has the capabilities any eBPF load needs.
+pub fn has_ebpf_permission() -> bool {
     let eff = cap_eff();
-
-    let bpf_ok =
-        root || (has_cap(eff, CAP_BPF) && has_cap(eff, CAP_PERFMON)) || has_cap(eff, CAP_SYS_ADMIN);
-    if !bpf_ok {
-        return Err(
-            "insufficient capabilities for eBPF (need root, or CAP_BPF+CAP_PERFMON, or CAP_SYS_ADMIN)"
-                .to_string(),
-        );
+    let has_permission = unistd::geteuid().is_root()
+        || (has_cap(eff, CAP_BPF) && has_cap(eff, CAP_PERFMON))
+        || has_cap(eff, CAP_SYS_ADMIN);
+    if !has_permission {
+        let aperf_path = std::env::current_exe()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "<path to aperf>".to_string());
+        info!("eBPF collection disabled (requires root, CAP_BPF+CAP_PERFMON, or CAP_SYS_ADMIN). To enable, run APerf with sudo or run `sudo setcap cap_bpf,cap_perfmon+ep {aperf_path}` first");
     }
-    Ok(())
+    has_permission
 }
 
 pub fn memlock_hint() -> Option<&'static str> {
