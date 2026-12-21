@@ -1,6 +1,6 @@
 import React from "react";
 import { useReportState } from "../../ReportStateProvider";
-import { ZoomLevel } from "./utils";
+import { ZoomLevel, formatDurationMs } from "./utils";
 import { heatmapColor, getThemeColors } from "./colors";
 import { FlamegraphNode, strippedFrameName } from "./utils";
 
@@ -15,10 +15,9 @@ import { FlamegraphNode, strippedFrameName } from "./utils";
  * HeatmapCanvasProps
  *   Grid geometry (from useHeatmapLayout):
  *      numBlocks — total raw profiling blocks
- *      numDataCells — blocks after grouping (cells with real data)
- *      totalCells — data cells + buffer cells (fills the grid evenly)
- *      bufferCellsBefore — empty cells before real data starts
+ *      numDataCells — cells after grouping the blocks
  *      groupSize — how many raw blocks map to one cell
+ *      bufferBlocksBefore — blocks of the first column before the first block, drawn as buffer cells
  *      rowsPerCol, numColumns, cellSize — grid dimensions and pixel size per cell
  *      heatmapGridHeight — total pixel height of the grid
  *      axisHeight — pixel height reserved for the time axis label
@@ -30,7 +29,6 @@ import { FlamegraphNode, strippedFrameName } from "./utils";
  *   Time:
  *      blockWidthMs — duration each raw block represents
  *      alignedStartTimeMs — wall-clock start snapped to block boundaries
- *      alignedStartMs — visible start after zoom applied
  *
  *   Zoom:
  *      zoom — current zoom level object (range, scale factor)
@@ -48,18 +46,16 @@ import { FlamegraphNode, strippedFrameName } from "./utils";
 interface HeatmapCanvasProps {
   readonly numBlocks: number;
   readonly numDataCells: number;
-  readonly totalCells: number;
-  readonly bufferCellsBefore: number;
   readonly cellTotals: number[];
   readonly maxCellTotal: number;
   readonly groupSize: number;
+  readonly bufferBlocksBefore: number;
   readonly rowsPerCol: number;
   readonly numColumns: number;
   readonly cellSize: number;
   readonly heatmapGridHeight: number;
   readonly blockWidthMs: number;
   readonly alignedStartTimeMs: number;
-  readonly alignedStartMs: number;
   readonly zoom: ZoomLevel;
   readonly selection: [number, number];
   readonly baselineSelection: [number, number] | null;
@@ -79,18 +75,16 @@ interface HeatmapCanvasProps {
 export function HeatmapCanvas({
   numBlocks,
   numDataCells,
-  totalCells,
-  bufferCellsBefore,
   cellTotals,
   maxCellTotal,
   groupSize,
+  bufferBlocksBefore,
   rowsPerCol,
   numColumns,
   cellSize,
   heatmapGridHeight,
   blockWidthMs,
   alignedStartTimeMs,
-  alignedStartMs,
   zoom,
   selection,
   baselineSelection,
@@ -115,7 +109,8 @@ export function HeatmapCanvas({
     const canvas = canvasRef.current;
     if (!canvas) return;
     const dpr = window.devicePixelRatio || 1;
-    const w = numColumns * cellSize;
+    // At least wide enough for the start label
+    const w = Math.max(numColumns * cellSize, 60);
     const h = heatmapGridHeight + axisHeight;
     canvas.width = w * dpr;
     canvas.height = h * dpr;
@@ -127,34 +122,37 @@ export function HeatmapCanvas({
 
     if (numBlocks === 0) return;
 
+    // The cell of a block, counted from the first column's start
+    const cellStart = (block: number) => Math.floor((block + bufferBlocksBefore) / groupSize);
+    const cellEnd = (block: number) => Math.ceil((block + bufferBlocksBefore) / groupSize);
     const selStart = Math.min(selection[0], selection[1]);
     const selEnd = Math.max(selection[0], selection[1]);
-    const selCellStart = Math.floor(selStart / groupSize) + bufferCellsBefore;
-    const selCellEnd = Math.ceil(selEnd / groupSize) + bufferCellsBefore;
+    const selCellStart = cellStart(selStart);
+    const selCellEnd = cellEnd(selEnd);
     const dragActive = dragStart !== null && dragEnd !== null;
-    const dragCellMin = dragActive ? Math.floor(Math.min(dragStart!, dragEnd!) / groupSize) + bufferCellsBefore : -1;
-    const dragCellMax = dragActive ? Math.floor(Math.max(dragStart!, dragEnd!) / groupSize) + bufferCellsBefore : -1;
-    const bsCellStart = baselineSelection ? Math.floor(baselineSelection[0] / groupSize) + bufferCellsBefore : -1;
-    const bsCellEnd = baselineSelection ? Math.ceil(baselineSelection[1] / groupSize) + bufferCellsBefore : -1;
+    const dragCellMin = dragActive ? cellStart(Math.min(dragStart!, dragEnd!)) : -1;
+    const dragCellMax = dragActive ? cellStart(Math.max(dragStart!, dragEnd!)) : -1;
+    const bsCellStart = baselineSelection ? cellStart(baselineSelection[0]) : -1;
+    const bsCellEnd = baselineSelection ? cellEnd(baselineSelection[1]) : -1;
+    const firstDataCell = cellStart(0);
 
-    for (let i = 0; i < totalCells; i++) {
+    for (let i = 0; i < numColumns * rowsPerCol; i++) {
       const col = Math.floor(i / rowsPerCol);
       const row = i % rowsPerCol;
       const x = col * cellSize;
       const y = axisHeight + row * cellSize;
 
-      const isBuffer = i < bufferCellsBefore || i >= bufferCellsBefore + numDataCells;
-      if (isBuffer) {
+      // The cells of the first and last columns outside the profile
+      if (i < firstDataCell || i >= numDataCells) {
         c.fillStyle = theme.bgBuffer;
         c.fillRect(x, y, cellSize, cellSize);
-      } else {
-        const dataIdx = i - bufferCellsBefore;
-        const ratio = cellTotals[dataIdx] / maxCellTotal;
-        c.fillStyle = heatmapColor(ratio);
-        c.fillRect(x, y, cellSize, cellSize);
+        continue;
       }
 
-      if (!isBuffer && (i < selCellStart || i >= selCellEnd)) {
+      c.fillStyle = heatmapColor(cellTotals[i] / maxCellTotal);
+      c.fillRect(x, y, cellSize, cellSize);
+
+      if (i < selCellStart || i >= selCellEnd) {
         c.fillStyle = theme.overlayDim;
         c.fillRect(x, y, cellSize, cellSize);
       }
@@ -178,17 +176,17 @@ export function HeatmapCanvas({
 
     c.fillStyle = theme.textSubtle;
     c.font = "11px monospace";
-    const startLabel = new Date(alignedStartMs).toISOString().slice(11, 19);
+    // The first column's start
+    const startLabel = new Date(alignedStartTimeMs - bufferBlocksBefore * blockWidthMs).toISOString().slice(11, 19);
     c.textAlign = "left";
     c.fillText(startLabel, 0, 12);
   }, [
     numBlocks,
     numDataCells,
-    totalCells,
-    bufferCellsBefore,
     cellTotals,
     maxCellTotal,
     groupSize,
+    bufferBlocksBefore,
     selection,
     baselineSelection,
     dragStart,
@@ -198,12 +196,13 @@ export function HeatmapCanvas({
     numColumns,
     cellSize,
     heatmapGridHeight,
-    alignedStartMs,
+    blockWidthMs,
+    alignedStartTimeMs,
     theme,
   ]);
 
-  // Convert a mouse event position to the corresponding block index in the profile data.
-  // Returns null if the cursor is over the axis, buffer area, or out of bounds.
+  // Convert a mouse event position to the first block of its cell in the profile data.
+  // Returns null if the cursor is over the axis, a buffer cell, or out of bounds.
   const getBlockAt = React.useCallback(
     (e: React.MouseEvent<HTMLCanvasElement>): number | null => {
       const rect = e.currentTarget.getBoundingClientRect();
@@ -214,10 +213,8 @@ export function HeatmapCanvas({
       const row = Math.floor(y / cellSize);
       if (col < 0 || col >= numColumns || row < 0 || row >= rowsPerCol) return null;
       const cellIdx = col * rowsPerCol + row;
-      if (cellIdx < 0 || cellIdx >= totalCells) return null;
-      if (cellIdx < bufferCellsBefore || cellIdx >= bufferCellsBefore + numDataCells) return null;
-      const dataIdx = cellIdx - bufferCellsBefore;
-      const blockIdx = dataIdx * groupSize;
+      if (cellIdx < Math.floor(bufferBlocksBefore / groupSize) || cellIdx >= numDataCells) return null;
+      const blockIdx = Math.max(0, cellIdx * groupSize - bufferBlocksBefore);
       if (blockIdx >= numBlocks) return null;
       return blockIdx;
     },
@@ -225,12 +222,11 @@ export function HeatmapCanvas({
       cellSize,
       rowsPerCol,
       numColumns,
-      totalCells,
       numBlocks,
       groupSize,
+      bufferBlocksBefore,
       heatmapGridHeight,
       axisHeight,
-      bufferCellsBefore,
       numDataCells,
     ],
   );
@@ -260,9 +256,9 @@ export function HeatmapCanvas({
         return;
       }
       const rect = e.currentTarget.getBoundingClientRect();
-      const cellIdx = Math.floor(idx / groupSize);
+      const cellIdx = Math.floor((idx + bufferBlocksBefore) / groupSize);
       const startMs = idx * blockWidthMs;
-      const cellDurationLabel = zoom.cellMs >= 1000 ? `${zoom.cellMs / 1000}s` : `${zoom.cellMs}ms`;
+      const cellDurationLabel = formatDurationMs(zoom.cellMs);
       const utcLabel = new Date(alignedStartTimeMs + startMs).toISOString().slice(11, 22) + " UTC";
       setTooltip({
         x: e.clientX - rect.left,
@@ -270,7 +266,18 @@ export function HeatmapCanvas({
         text: `${utcLabel}  t=${(startMs / 1000).toFixed(2)}s (window=${cellDurationLabel})  samples=${cellTotals[cellIdx] || 0}`,
       });
     },
-    [dragStart, getBlockAt, groupSize, blockWidthMs, cellTotals, zoom, alignedStartTimeMs, setDragEnd, setTooltip],
+    [
+      dragStart,
+      getBlockAt,
+      groupSize,
+      bufferBlocksBefore,
+      blockWidthMs,
+      cellTotals,
+      zoom,
+      alignedStartTimeMs,
+      setDragEnd,
+      setTooltip,
+    ],
   );
 
   // End drag: commit the dragged range as either the active selection or baseline selection
@@ -278,7 +285,11 @@ export function HeatmapCanvas({
     if (dragStart !== null && dragEnd !== null) {
       const s = Math.min(dragStart, dragEnd);
       const e = Math.max(dragStart, dragEnd);
-      const end = Math.min(numBlocks, e + groupSize);
+      // The end of the cell of the last block
+      const end = Math.min(
+        numBlocks,
+        (Math.floor((e + bufferBlocksBefore) / groupSize) + 1) * groupSize - bufferBlocksBefore,
+      );
       if (end > s) {
         if (dragIsBaseline) {
           setBaselineSelection([s, end]);
@@ -295,6 +306,7 @@ export function HeatmapCanvas({
     dragEnd,
     numBlocks,
     groupSize,
+    bufferBlocksBefore,
     dragIsBaseline,
     setSelection,
     setBaselineSelection,
@@ -461,8 +473,8 @@ export function HeatmapInfoBar({
             }}
           >
             {zoomLevels.map((z) => (
-              <option key={z.id} value={z.id} disabled={z.disabled}>
-                {z.disabled ? `${z.label} (too long)` : z.label}
+              <option key={z.id} value={z.id}>
+                {z.label}
               </option>
             ))}
           </select>

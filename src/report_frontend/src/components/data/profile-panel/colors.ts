@@ -12,8 +12,9 @@ export interface ThemeColors {
   borderSubtle: string;
   bgSurface: string;
   bgMuted: string;
-  bgBuffer: string;
   bgRoot: string;
+  /** Heatmap cells outside the profile */
+  bgBuffer: string;
   overlayDim: string;
   overlayDimmed: string;
   selectionBorder: string;
@@ -34,8 +35,8 @@ const DARK_THEME: ThemeColors = {
   borderSubtle: "#555",
   bgSurface: "#1e1e1e",
   bgMuted: "#2a2a2a",
-  bgBuffer: "#2a2a2a",
   bgRoot: "#676767",
+  bgBuffer: "#2a2a2a",
   overlayDim: "rgba(0,0,0,0.55)",
   overlayDimmed: "rgba(0,0,0,0.4)",
   selectionBorder: "#58a6ff",
@@ -56,8 +57,8 @@ const LIGHT_THEME: ThemeColors = {
   borderSubtle: "#999",
   bgSurface: "#fff",
   bgMuted: "#f0f0f0",
-  bgBuffer: "#e0e0e0",
   bgRoot: "#ddd",
+  bgBuffer: "#e0e0e0",
   overlayDim: "rgba(255,255,255,0.55)",
   overlayDimmed: "rgba(255,255,255,0.4)",
   selectionBorder: "#0073bb",

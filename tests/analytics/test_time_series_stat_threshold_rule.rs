@@ -7,8 +7,8 @@ use aperf::data::common::data_formats::AperfData;
 use aperf::data::common::processed_data_accessor::ProcessedDataAccessor;
 
 use super::test_helpers::{
-    create_processed_data, create_time_series_data, create_time_series_data_multi_series,
-    DataFindingsExt,
+    create_accessor_with_time_ranges, create_processed_data, create_time_series_data,
+    create_time_series_data_multi_series, DataFindingsExt,
 };
 
 #[test]
@@ -298,23 +298,19 @@ fn test_time_range_changes_stat() {
     );
     assert_eq!(findings.num_runs_with_findings(), 1);
 
-    // Time range 0:2 → [10,20], avg = 15 → no finding
-    let mut accessor = ProcessedDataAccessor::from_time_ranges(
+    // Time range 0:2 → [10,20,30], avg = 20 → no finding
+    let mut accessor = create_accessor_with_time_ranges(
         HashMap::from([("run1".to_string(), 0)]),
         HashMap::from([("run1".to_string(), 2)]),
-        HashMap::new(),
-        HashMap::new(),
     );
     let mut findings2 = DataFindings::default();
     rule.analyze(&mut findings2, &mut processed_data, &mut accessor);
     assert_eq!(findings2.num_runs_with_findings(), 0);
 
-    // Time range 3:5 → [90,90], avg = 90 → finding
-    let mut accessor2 = ProcessedDataAccessor::from_time_ranges(
+    // Time range 3:5 → [90,90,90], avg = 90 → finding
+    let mut accessor2 = create_accessor_with_time_ranges(
         HashMap::from([("run1".to_string(), 3)]),
         HashMap::from([("run1".to_string(), 5)]),
-        HashMap::new(),
-        HashMap::new(),
     );
     let mut findings3 = DataFindings::default();
     rule.analyze(&mut findings3, &mut processed_data, &mut accessor2);
@@ -364,8 +360,8 @@ fn test_time_range_multi_run() {
     assert!(findings.has_findings_for_run("run2"));
     assert!(!findings.has_findings_for_run("run3"));
 
-    // Time range 0:2 → run1 avg=15, run2 avg=90, run3 avg=40 → only run2
-    let mut accessor = ProcessedDataAccessor::from_time_ranges(
+    // Time range 0:2 → run1 avg=20, run2 avg=90, run3 avg=40 → only run2
+    let mut accessor = create_accessor_with_time_ranges(
         HashMap::from([
             ("run1".to_string(), 0),
             ("run2".to_string(), 0),
@@ -376,16 +372,14 @@ fn test_time_range_multi_run() {
             ("run2".to_string(), 2),
             ("run3".to_string(), 2),
         ]),
-        HashMap::new(),
-        HashMap::new(),
     );
     let mut findings2 = DataFindings::default();
     rule.analyze(&mut findings2, &mut processed_data, &mut accessor);
     assert_eq!(findings2.num_runs_with_findings(), 1);
     assert!(findings2.has_findings_for_run("run2"));
 
-    // Time range 3:5 → run1 avg=90, run2 avg=15, run3 avg=40 → only run1
-    let mut accessor2 = ProcessedDataAccessor::from_time_ranges(
+    // Time range 3:5 → run1 avg=90, run2 avg=20, run3 avg=40 → only run1
+    let mut accessor2 = create_accessor_with_time_ranges(
         HashMap::from([
             ("run1".to_string(), 3),
             ("run2".to_string(), 3),
@@ -396,8 +390,6 @@ fn test_time_range_multi_run() {
             ("run2".to_string(), 5),
             ("run3".to_string(), 5),
         ]),
-        HashMap::new(),
-        HashMap::new(),
     );
     let mut findings3 = DataFindings::default();
     rule.analyze(&mut findings3, &mut processed_data, &mut accessor2);

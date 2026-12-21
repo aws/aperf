@@ -1,23 +1,25 @@
-import { Profile } from "../../../definitions/types";
 import { RUNS } from "../../../definitions/data-config";
 import { FrameType, getFrameType } from "./colors";
 import {
   aggregateByFrame,
-  blockTotal,
+  blockTotals,
   buildFlamegraph,
   computeNodeSelfSamples,
+  DecodedProfile,
   filteredStacks,
   flattenFlamegraph,
   FlamegraphNode,
+  FlamegraphWindow,
   frameKey,
+  matchBaselineStacks,
   searchMatchStats,
   topFunctionName,
 } from "./utils";
 
 export interface ProfileViewInputs {
-  readonly profile: Profile;
+  readonly profile: DecodedProfile;
   /** The base run's profile, diffed against while `showDiff` is on. */
-  readonly baseline: Profile | undefined;
+  readonly baseline: DecodedProfile | undefined;
   readonly filterRe: RegExp | null;
   readonly searchRe: RegExp | null;
   readonly reverse: boolean;
@@ -28,26 +30,34 @@ export interface ProfileViewInputs {
   /** The base run's selection, which limits `baseline`. */
   readonly baseRunSelection: [number, number] | null;
   readonly groupSize: number;
+  /** Blocks of the first heatmap column before the first block */
+  readonly bufferBlocksBefore: number;
   readonly numDataCells: number;
+  /** What the flamegraph is built for (see FlamegraphView): its width, zoomed node and horizontal window. */
+  readonly widthPx: number;
+  readonly zoomKey: string | null;
+  readonly window: FlamegraphWindow | null;
 }
 
 /** Everything the heatmap, info bar, flamegraph, and Top Functions table render. */
 export interface ProfileView {
-  /** Filtered samples per heatmap cell (`groupSize` blocks each), from the first block. */
+  /** Filtered samples per heatmap cell (`groupSize` blocks each), from the first column's start. */
   readonly cellTotals: number[];
   /** The largest cell total, at least 1; the top of the heatmap color scale. */
   readonly maxCellTotal: number;
   /** Filtered samples in the selected blocks, shown in the info bar. */
   readonly selSamples: number;
-  /** The selection's flamegraph (reversed with `reverse`); null when it has no samples. */
+  /** The selection's flamegraph (reversed with `reverse`) with the drawn nodes; null when it has no samples. */
   readonly flamegraphRoot: FlamegraphNode | null;
   /** Every node of `flamegraphRoot`, parents before children, for drawing and hit-testing. */
   readonly flatNodes: FlamegraphNode[];
-  /** The diff baseline's flamegraph; null when not diffing or the baseline has no samples. */
-  readonly baselineRoot: FlamegraphNode | null;
+  /** [baseline, current] samples of every drawn node's stack (see matchBaselineStacks); null when not diffing. */
+  readonly stackCounts: Map<FlamegraphNode, [number, number]> | null;
+  /** The diff baseline's samples; 0 when not diffing. */
+  readonly baselineTotal: number;
   /** Whether there is a baseline: a ctrl-drag selection, or Diff on in a later run. */
   readonly diffing: boolean;
-  /** Flamegraph frames matching Search, and the samples under them (nested matches count once). */
+  /** Frames matching Search, and the samples under them (nested matches count once). */
   readonly searchMatches: { count: number; totalSamples: number };
   /** Top Functions rows for the selection, sorted by self samples. */
   readonly framesList: FrameEntry[];
@@ -57,8 +67,8 @@ export interface ProfileView {
 
 /** The samples a diff compares against: a profile and its per-node self samples. */
 interface BaselineSamples {
-  target: Profile;
-  nodeSelf: Map<number, number>;
+  target: DecodedProfile;
+  nodeSelf: Float64Array;
 }
 
 /** One row in the Top Functions table. */
@@ -84,34 +94,51 @@ export interface BaselineFrameStats {
  */
 export function createProfileViewDerivedValues(): (inputs: ProfileViewInputs) => ProfileView {
   const filterMatched = memoLast(sharedFilteredStacks);
-  const blockTotals = memoLast((blocks: Profile["blocks"], matched: boolean[] | null) =>
-    (blocks ?? []).map((block) => blockTotal(block, matched)),
-  );
+  const filteredBlockTotals = memoLast(blockTotals);
   const cells = memoLast(heatmapCells);
   const selSamples = memoLast(sumRange);
-  const nodeSelf = memoLast((profile: Profile, matched: boolean[] | null, [start, end]: [number, number]) =>
+  const nodeSelf = memoLast((profile: DecodedProfile, matched: Uint8Array | null, [start, end]: [number, number]) =>
     sharedNodeSelf(profile, start, end, matched),
   );
-  const flamegraph = memoLast(sharedFlamegraph);
+  const flamegraph = memoLast(
+    (
+      profile: DecodedProfile,
+      self: Float64Array,
+      reverse: boolean,
+      widthPx: number,
+      focusKey: string | null,
+      viewWindow: FlamegraphWindow | null,
+    ) => buildFlamegraph(profile, self, reverse, { widthPx, focusKey, window: viewWindow }),
+  );
   const flatNodes = memoLast((root: FlamegraphNode | null) => (root ? flattenFlamegraph(root) : []));
   const topFunctions = memoLast(topFunctionRows);
   const baselineSamples = memoLast(selectBaselineSamples);
   const baselineFrames = memoLast(baselineFrameStats);
-  // Built the same way as the current flamegraph so their stacks can be matched by
-  // frame name (see matchBaselineStacks).
-  const baselineFlamegraph = memoLast((base: BaselineSamples | null, reverse: boolean) =>
-    base ? sharedFlamegraph(base.target, base.nodeSelf, reverse) : null,
+  // The baseline's samples of the drawn nodes' stacks, matched by frame name
+  const stackCounts = memoLast(
+    (
+      root: FlamegraphNode | null,
+      profile: DecodedProfile,
+      self: Float64Array,
+      base: BaselineSamples | null,
+      reverse: boolean,
+    ) => (root && base ? matchBaselineStacks(root, profile, self, base.target, base.nodeSelf, reverse) : null),
   );
-  const search = memoLast((root: FlamegraphNode | null, searchRe: RegExp | null) =>
-    searchRe && root ? searchMatchStats(root, searchRe) : { count: 0, totalSamples: 0 },
+  const baselineTotal = memoLast((base: BaselineSamples | null) => {
+    let total = 0;
+    if (base) for (const v of base.nodeSelf) total += v;
+    return total;
+  });
+  const search = memoLast((profile: DecodedProfile, self: Float64Array, searchRe: RegExp | null) =>
+    searchRe ? searchMatchStats(profile, self, searchRe) : { count: 0, totalSamples: 0 },
   );
 
   return function deriveProfileView(inputs: ProfileViewInputs): ProfileView {
     const { profile, filterRe, selection, reverse } = inputs;
     const matched = filterMatched(profile, filterRe);
-    const totals = blockTotals(profile.blocks, matched);
+    const totals = filteredBlockTotals(profile, matched);
     const curSelf = nodeSelf(profile, matched, selection);
-    const root = flamegraph(profile, curSelf, reverse);
+    const root = flamegraph(profile, curSelf, reverse, inputs.widthPx, inputs.zoomKey, inputs.window);
     const base = baselineSamples(
       profile,
       matched,
@@ -122,13 +149,14 @@ export function createProfileViewDerivedValues(): (inputs: ProfileViewInputs) =>
       inputs.baseRunSelection,
     );
     return {
-      ...cells(totals, inputs.groupSize, inputs.numDataCells),
+      ...cells(totals, inputs.groupSize, inputs.bufferBlocksBefore, inputs.numDataCells),
       selSamples: selSamples(totals, selection),
       flamegraphRoot: root,
       flatNodes: flatNodes(root),
-      baselineRoot: baselineFlamegraph(base, reverse),
+      stackCounts: stackCounts(root, profile, curSelf, base, reverse),
+      baselineTotal: baselineTotal(base),
       diffing: base !== null,
-      searchMatches: search(root, inputs.searchRe),
+      searchMatches: search(profile, curSelf, inputs.searchRe),
       framesList: topFunctions(profile, curSelf),
       baselineByFrame: baselineFrames(base),
     };
@@ -145,7 +173,7 @@ function memoLast<A extends unknown[], R>(fn: (...args: A) => R): (...args: A) =
   };
 }
 
-const sharedCaches: Map<Profile, unknown>[] = [];
+const sharedCaches: Map<DecodedProfile, unknown>[] = [];
 
 /** Drop all shared results, when the panel unmounts. */
 export function clearSharedProfileResults(): void {
@@ -153,12 +181,12 @@ export function clearSharedProfileResults(): void {
 }
 
 function memoPerProfile<A extends unknown[], R>(
-  fn: (profile: Profile, ...args: A) => R,
+  fn: (profile: DecodedProfile, ...args: A) => R,
   size = 2,
-): (profile: Profile, ...args: A) => R {
-  const cache = new Map<Profile, { args: A; result: R }[]>();
+): (profile: DecodedProfile, ...args: A) => R {
+  const cache = new Map<DecodedProfile, { args: A; result: R }[]>();
   sharedCaches.push(cache);
-  return (profile: Profile, ...args: A) => {
+  return (profile: DecodedProfile, ...args: A) => {
     const entries = cache.get(profile) ?? [];
     const hit = entries.find((entry) => args.every((arg, i) => Object.is(arg, entry.args[i])));
     const result = hit ? hit.result : fn(profile, ...args);
@@ -172,16 +200,12 @@ function memoPerProfile<A extends unknown[], R>(
 
 const sharedFilteredStacks = memoPerProfile(filteredStacks);
 const sharedNodeSelf = memoPerProfile(computeNodeSelfSamples);
-const sharedFlamegraph = memoPerProfile(buildFlamegraph);
 const sharedAggregateByFrame = memoPerProfile(aggregateByFrame);
 
-function heatmapCells(blockTotals: number[], groupSize: number, numDataCells: number) {
-  let cellTotals = blockTotals;
-  if (groupSize !== 1) {
-    cellTotals = new Array<number>(numDataCells).fill(0);
-    for (let i = 0; i < blockTotals.length; i++) {
-      cellTotals[Math.floor(i / groupSize)] += blockTotals[i];
-    }
+function heatmapCells(blockTotals: number[], groupSize: number, bufferBlocksBefore: number, numDataCells: number) {
+  const cellTotals = new Array<number>(numDataCells).fill(0);
+  for (let i = 0; i < blockTotals.length; i++) {
+    cellTotals[Math.floor((i + bufferBlocksBefore) / groupSize)] += blockTotals[i];
   }
   return { cellTotals, maxCellTotal: cellTotals.reduce((max, v) => (v > max ? v : max), 1) };
 }
@@ -193,9 +217,9 @@ function sumRange(blockTotals: number[], [start, end]: [number, number]): number
 }
 
 function selectBaselineSamples(
-  profile: Profile,
-  matched: boolean[] | null,
-  baseline: Profile | undefined,
+  profile: DecodedProfile,
+  matched: Uint8Array | null,
+  baseline: DecodedProfile | undefined,
   filterRe: RegExp | null,
   showDiff: boolean,
   baselineSelection: [number, number] | null,
@@ -209,7 +233,7 @@ function selectBaselineSamples(
   }
   if (!showDiff || !baseline || baseline === profile) return null;
   const start = baseRunSelection ? baseRunSelection[0] : 0;
-  const end = baseRunSelection ? baseRunSelection[1] : baseline.blocks.length;
+  const end = baseRunSelection ? baseRunSelection[1] : baseline.numBlocks;
   return {
     target: baseline,
     nodeSelf: sharedNodeSelf(baseline, start, end, sharedFilteredStacks(baseline, filterRe)),
@@ -224,7 +248,7 @@ function baselineFrameStats(base: BaselineSamples | null): Map<string, BaselineF
   const { target, nodeSelf } = base;
 
   let rootTotal = 0;
-  for (const v of nodeSelf.values()) rootTotal += v;
+  for (const v of nodeSelf) rootTotal += v;
   if (rootTotal === 0) rootTotal = 1;
 
   const byFrame = sharedAggregateByFrame(target, nodeSelf);
@@ -236,22 +260,19 @@ function baselineFrameStats(base: BaselineSamples | null): Map<string, BaselineF
 }
 
 // Each row carries the display name + type (cached once here, derived from
-// the raw frame name in `frame_map`); `frameKey(name, type)` is the row id.
-function topFunctionRows(profile: Profile, nodeSelf: Map<number, number>): FrameEntry[] {
-  const frames = profile.frame_map?.frame_id_to_frame;
-  if (!frames) return [];
-
+// the raw frame name in `frames`); `frameKey(name, type)` is the row id.
+function topFunctionRows(profile: DecodedProfile, nodeSelf: Float64Array): FrameEntry[] {
   const byFrame = sharedAggregateByFrame(profile, nodeSelf);
 
   let rootTotal = 0;
-  for (const v of nodeSelf.values()) rootTotal += v;
+  for (const v of nodeSelf) rootTotal += v;
   if (rootTotal === 0) rootTotal = 1;
 
   const rows: FrameEntry[] = [];
   const seen = new Set<string>();
-  for (const frame of frames) {
-    const name = topFunctionName(frame.name);
-    const type = getFrameType(frame.name);
+  for (const frameName of profile.frames) {
+    const name = topFunctionName(frameName);
+    const type = getFrameType(frameName);
     const key = frameKey(name, type);
     if (seen.has(key)) continue;
     seen.add(key);

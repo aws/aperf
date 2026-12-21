@@ -1,8 +1,8 @@
 use aperf::analytics::profile_stack_frame_threshold_rule::ProfileStackFrameThresholdRule;
 use aperf::analytics::{Analyze, DataFindings, Score};
-use aperf::data::common::data_formats::{AperfData, Profiler, ProfilingData};
+use aperf::data::common::data_formats::{AperfData, ProfilingData};
 use aperf::data::common::processed_data_accessor::ProcessedDataAccessor;
-use aperf::profiling::ThreadState;
+use aperf::profiling::{Profiler, ThreadState};
 use std::collections::HashMap;
 
 use super::test_helpers::{create_processed_data, DataFindingsExt};
@@ -13,8 +13,8 @@ use super::test_helpers::{create_processed_data, DataFindingsExt};
 ///   frame4;frame5;frame6 75
 ///   frame1;frame7 90
 fn create_profiler_instance(group_name: &str) -> Profiler {
-    let mut pd = Profiler::new(0);
-    let ts = ThreadState::from_str("STATE_DEFAULT");
+    let mut pd = Profiler::new_with_block_width(0, 20);
+    let ts = ThreadState::from_jfr_name("STATE_DEFAULT");
     pd.insert_stack(
         group_name,
         0,
@@ -43,6 +43,7 @@ fn create_profiler_instance(group_name: &str) -> Profiler {
         &["frame1", "frame7"].map(String::from),
         90,
     );
+    pd.finish_build();
     pd
 }
 

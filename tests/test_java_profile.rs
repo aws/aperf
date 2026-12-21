@@ -2,9 +2,10 @@ use aperf::data::common::data_formats::AperfData;
 use aperf::data::java_profile::JavaProfile;
 use aperf::data::ProcessData;
 use aperf::data_processing::ReportParams;
+use aperf::profiling::{Profiler, ThreadState};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 fn setup_test_env() -> (TempDir, PathBuf, PathBuf, ReportParams) {
@@ -31,7 +32,7 @@ fn setup_test_env() -> (TempDir, PathBuf, PathBuf, ReportParams) {
     (temp_dir, data_dir, report_dir, params)
 }
 
-fn create_jps_map(data_dir: &PathBuf, run_name: &str, process_map: HashMap<String, Vec<String>>) {
+fn create_jps_map(data_dir: &Path, run_name: &str, process_map: HashMap<String, Vec<String>>) {
     let jps_map_content = serde_json::to_string(&process_map).unwrap();
     fs::write(
         data_dir.join(format!("{}-jps-map.json", run_name)),
@@ -40,7 +41,21 @@ fn create_jps_map(data_dir: &PathBuf, run_name: &str, process_map: HashMap<Strin
     .unwrap();
 }
 
-fn create_html_file(data_dir: &PathBuf, run_name: &str, pid: &str, metric: &str) {
+/// Writes the profiler data of a JVM as a recording does, with a cpu profile only.
+fn create_profiler_data(data_dir: &Path, pid: &str) {
+    let mut profiler = Profiler::new_with_block_width(0, 20);
+    let frames = ["main".to_string()];
+    profiler.insert_stack("cpu", 0, ThreadState::AsyncDefault, &frames, 1);
+    profiler.finish_build();
+    fs::write(
+        data_dir.join(format!("java_profiler_data_{}.json", pid)),
+        serde_json::to_string(&profiler).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Writes a jfrconv HTML graph, as old versions of APerf did.
+fn create_html_file(data_dir: &Path, run_name: &str, pid: &str, metric: &str) {
     let filename = if metric == "legacy" {
         format!("{}-java-flamegraph-{}.html", run_name, pid)
     } else {
@@ -53,68 +68,64 @@ fn create_html_file(data_dir: &PathBuf, run_name: &str, pid: &str, metric: &str)
     .unwrap();
 }
 
+fn sorted_keys<V>(map: &HashMap<String, V>) -> Vec<&str> {
+    let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+    keys.sort();
+    keys
+}
+
 #[test]
 fn test_process_raw_data_with_valid_files() {
-    let (_temp_dir, data_dir, report_dir, params) = setup_test_env();
+    let (_temp_dir, data_dir, _report_dir, params) = setup_test_env();
 
     let mut process_map = HashMap::new();
     process_map.insert("12345".to_string(), vec!["TestApp".to_string()]);
     process_map.insert("67890".to_string(), vec!["AnotherApp".to_string()]);
 
     create_jps_map(&data_dir, &params.run_name, process_map.clone());
-
-    for metric in &["cpu", "alloc", "wall", "legacy"] {
-        for (pid, _) in &process_map {
-            create_html_file(&data_dir, &params.run_name, pid, metric);
-        }
+    for pid in process_map.keys() {
+        create_profiler_data(&data_dir, pid);
     }
 
     let mut java_profile = JavaProfile::new();
     let result = java_profile.process_raw_data(&params, vec![]);
 
-    assert!(result.is_ok());
-    if let Ok(AperfData::Profile(profiling_data)) = result {
-        // 2 JVMs from the jps map.
-        assert_eq!(profiling_data.profilers.len(), 2);
-        // No JFR profiler-data files were created in this test, but the processor
-        // seeds an empty Profile for each metric in PROFILE_METRICS so the frontend
-        // renders a tab for each of them.
-        for (_name, profiler) in &profiling_data.profilers {
-            assert_eq!(profiler.profiles.len(), 3);
-            assert!(profiler.profiles.contains_key("cpu"));
-            assert!(profiler.profiles.contains_key("wall"));
-            assert!(profiler.profiles.contains_key("alloc"));
+    let Ok(AperfData::Profile(mut profiling_data)) = result else {
+        panic!("expected profiling data");
+    };
+    assert_eq!(
+        sorted_keys(&profiling_data.profilers),
+        ["AnotherApp", "TestApp"]
+    );
+    // The recorded cpu profile is kept, and the other metrics get an empty profile so the
+    // frontend renders a tab for each of them.
+    for profiler in profiling_data.profilers.values_mut() {
+        assert_eq!(
+            sorted_keys(&profiler.packed_profiles),
+            ["alloc", "cpu", "wall"]
+        );
+        for (metric, samples) in [("cpu", 1), ("alloc", 0), ("wall", 0)] {
+            assert_eq!(profiler.get_total_samples(metric, &[]), samples, "{metric}");
         }
-    }
-
-    // Verify the jfrconv-generated HTML files were copied to the report data dir.
-    for metric in &["cpu", "alloc", "wall"] {
-        for pid in &["12345", "67890"] {
-            assert!(report_dir
-                .join("data/js")
-                .join(format!("test_run-java-profile-{}-{}.html", pid, metric))
-                .exists());
-        }
-    }
-    for pid in &["12345", "67890"] {
-        assert!(report_dir
-            .join("data/js")
-            .join(format!("test_run-java-flamegraph-{}.html", pid))
-            .exists());
     }
 }
 
 #[test]
 fn test_process_raw_data_with_missing_jps_map() {
-    let (_temp_dir, _data_dir, _report_dir, params) = setup_test_env();
+    let (_temp_dir, data_dir, _report_dir, params) = setup_test_env();
+    // Without the jps map no JVM is known, so its profiler data isn't read
+    create_profiler_data(&data_dir, "12345");
 
     let mut java_profile = JavaProfile::new();
     let result = java_profile.process_raw_data(&params, vec![]);
 
-    assert!(result.is_ok());
-    if let Ok(AperfData::Profile(profiling_data)) = result {
-        assert!(profiling_data.profilers.is_empty());
-    }
+    let Ok(AperfData::Graph(graph_data)) = result else {
+        panic!("expected the fallback graph data");
+    };
+    assert!(graph_data
+        .graph_groups
+        .iter()
+        .all(|graph_group| graph_group.graphs.is_empty()));
 }
 
 #[test]
@@ -127,56 +138,49 @@ fn test_process_raw_data_with_duplicate_jvm_names() {
     process_map.insert("11111".to_string(), vec!["TestApp".to_string()]);
 
     create_jps_map(&data_dir, &params.run_name, process_map.clone());
-
-    for (pid, _) in &process_map {
-        create_html_file(&data_dir, &params.run_name, pid, "cpu");
+    for pid in process_map.keys() {
+        create_profiler_data(&data_dir, pid);
     }
 
     let mut java_profile = JavaProfile::new();
     let result = java_profile.process_raw_data(&params, vec![]);
 
-    assert!(result.is_ok());
-    if let Ok(AperfData::Profile(profiling_data)) = result {
-        // 3 deduped JVM entries
-        assert_eq!(profiling_data.profilers.len(), 3);
-        let names: Vec<String> = profiling_data.profilers.keys().cloned().collect();
-        assert!(names.iter().any(|n| n == "TestApp"));
-        assert!(names.iter().any(|n| n == "TestApp (1)"));
-        assert!(names.iter().any(|n| n == "TestApp (2)"));
-    }
+    let Ok(AperfData::Profile(profiling_data)) = result else {
+        panic!("expected profiling data");
+    };
+    assert_eq!(
+        sorted_keys(&profiling_data.profilers),
+        ["TestApp", "TestApp (1)", "TestApp (2)"]
+    );
 }
 
 #[test]
-fn test_process_raw_data_with_no_html_files() {
+fn test_process_raw_data_with_missing_profiler_data() {
     let (_temp_dir, data_dir, _report_dir, params) = setup_test_env();
 
     let mut process_map = HashMap::new();
     process_map.insert("12345".to_string(), vec!["TestApp".to_string()]);
+    process_map.insert("67890".to_string(), vec!["AnotherApp".to_string()]);
 
     create_jps_map(&data_dir, &params.run_name, process_map);
+    // Only one JVM has profiler data
+    create_profiler_data(&data_dir, "12345");
 
     let mut java_profile = JavaProfile::new();
     let result = java_profile.process_raw_data(&params, vec![]);
 
-    assert!(result.is_ok());
-    if let Ok(AperfData::Profile(profiling_data)) = result {
-        // Even with no graphs and no profiler-data JSON, every JVM in the jps map
-        // gets a default Profiler with one empty Profile per metric. Frontend
-        // ProfilingDataPage will treat each as "no data".
-        assert_eq!(profiling_data.profilers.len(), 1);
-        let (_name, profiler) = profiling_data.profilers.iter().next().unwrap();
-        assert_eq!(profiler.profiles.len(), 3);
-        for metric in &["cpu", "wall", "alloc"] {
-            let profile = profiler.profiles.get(*metric).unwrap();
-            assert!(profile.blocks.is_empty());
-        }
-    }
+    let Ok(AperfData::Profile(profiling_data)) = result else {
+        panic!("expected profiling data");
+    };
+    assert_eq!(sorted_keys(&profiling_data.profilers), ["TestApp"]);
 }
 
 #[test]
-fn test_process_raw_data_with_complex_duplicate_names_and_missing_files() {
+fn test_process_raw_data_falls_back_to_graph_data() {
     let (_temp_dir, data_dir, report_dir, params) = setup_test_env();
 
+    // An old run: jfrconv HTML graphs of JVMs with the same names, some missing, and no
+    // profiler data
     let mut process_map = HashMap::new();
     process_map.insert("1001".to_string(), vec!["App".to_string()]);
     process_map.insert("1002".to_string(), vec!["App".to_string()]);
@@ -212,22 +216,41 @@ fn test_process_raw_data_with_complex_duplicate_names_and_missing_files() {
     let mut java_profile = JavaProfile::new();
     let result = java_profile.process_raw_data(&params, vec![]);
 
-    assert!(result.is_ok());
-    if let Ok(AperfData::Profile(profiling_data)) = result {
-        // 8 JVMs total (6 App deduped + 2 Service deduped). Each PID had at least
-        // one jfrconv HTML graph, so all of them are recorded.
-        assert_eq!(profiling_data.profilers.len(), 8);
-
-        // Verify deduped App names exist
-        let names: Vec<String> = profiling_data.profilers.keys().cloned().collect();
-        assert!(names.iter().any(|n| n == "App"));
-        assert!(names.iter().any(|n| n == "App (1)"));
-        assert!(names.iter().any(|n| n == "App (2)"));
-        assert!(names.iter().any(|n| n == "App (3)"));
-        assert!(names.iter().any(|n| n == "App (4)"));
-        assert!(names.iter().any(|n| n == "App (5)"));
-        assert!(names.iter().any(|n| n == "Service"));
-    }
+    let Ok(AperfData::Graph(graph_data)) = result else {
+        panic!("expected the graph data of an old run");
+    };
+    // Each metric has the graphs created above, and every JVM has a graph under its deduped name
+    let num_graphs = |group_name: &str| {
+        graph_data
+            .graph_groups
+            .iter()
+            .find(|graph_group| graph_group.group_name == group_name)
+            .map_or(0, |graph_group| graph_group.graphs.len())
+    };
+    assert_eq!(
+        ["cpu", "alloc", "wall", "legacy"].map(num_graphs),
+        [7, 5, 4, 2]
+    );
+    let mut names: Vec<&str> = graph_data
+        .graph_groups
+        .iter()
+        .flat_map(|graph_group| graph_group.graphs.keys().map(String::as_str))
+        .collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(
+        names,
+        [
+            "App",
+            "App (1)",
+            "App (2)",
+            "App (3)",
+            "App (4)",
+            "App (5)",
+            "Service",
+            "Service (1)"
+        ]
+    );
 
     // Verify the jfrconv-generated HTML files were copied to the report data dir.
     // Counts mirror the per-metric file creations above.

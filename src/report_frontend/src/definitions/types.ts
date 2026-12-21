@@ -75,14 +75,27 @@ export interface Profiler {
   readonly start_time_ms: number;
   readonly block_width_ms: number;
   readonly metadata: KeyValueData;
-  readonly profiles: { [key in string]: Profile };
+  readonly packed_profiles: { [key in string]: PackedProfile };
 }
 
-export interface Profile {
-  readonly blocks: { [threadStateId: string]: { [nodeId: string]: number } }[];
-  readonly time_range: [number, number];
-  readonly context_tree: CCTreeNode[];
-  readonly frame_map: FrameMap;
+/**
+ * A profile in the packed format of the run data and the report. The call tree nodes are in depth-first order (node 0
+ * is the root), and the parent of a node is the closest preceding node that is one level shallower.
+ *
+ * `data` holds the base64 chunks of a zlib stream: the UTF-8 length of every frame name (`num_frames`) and then the
+ * names, the frame id and the depth of every node (`num_nodes` each), and then for every thread state, in the order
+ * of `thread_states`: its block offset deltas
+ * (`num_blocks`), and its leaf nodes and their counts (its blocks size each). The leaf nodes are in block order,
+ * and in every block sorted by node id, with every node id after the first of a block stored as the delta from the
+ * previous one.
+ */
+export interface PackedProfile {
+  readonly num_frames: number;
+  readonly num_nodes: number;
+  readonly num_blocks: number;
+  readonly thread_states: number[];
+  readonly blocks_sizes: number[];
+  readonly data: string[];
 }
 
 // TODO: GraphData is a temporary format used only by hotline. It will be
@@ -94,17 +107,6 @@ export interface GraphData {
 export interface GraphGroup {
   readonly group_name: string;
   readonly graphs: { [key in string]: GraphInfo };
-}
-
-export interface CCTreeNode {
-  readonly parent: number | null;
-  readonly frame_id: number;
-  readonly sample_stats: { [threadStateId: string]: { total_samples: number; self_samples: number } };
-  readonly children: { [childFrameId: string]: number };
-}
-
-export interface FrameMap {
-  readonly frame_id_to_frame: { name: string; node_ids: number[] }[];
 }
 
 export interface GraphInfo {

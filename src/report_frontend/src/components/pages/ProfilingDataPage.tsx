@@ -43,8 +43,8 @@ function getProfileNames(dataType: DataType, profilerName: string): SegmentedCon
   for (const runName of RUNS) {
     const reportData = PROCESSED_DATA[dataType]?.runs?.[runName] as ProfilingData | undefined;
     const profiler = reportData?.profilers?.[profilerName];
-    if (!profiler?.profiles) continue;
-    for (const profileName in profiler.profiles) {
+    if (!profiler?.packed_profiles) continue;
+    for (const profileName in profiler.packed_profiles) {
       profileNames.add(profileName);
     }
   }

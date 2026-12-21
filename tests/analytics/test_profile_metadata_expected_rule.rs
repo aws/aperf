@@ -1,9 +1,8 @@
 use aperf::analytics::profile_metadata_expected_rule::ProfileMetadataExpectedRule;
 use aperf::analytics::{Analyze, DataFindings, Score};
-use aperf::data::common::data_formats::{
-    AperfData, KeyValueData, KeyValueGroup, Profiler, ProfilingData,
-};
+use aperf::data::common::data_formats::{AperfData, KeyValueData, KeyValueGroup, ProfilingData};
 use aperf::data::common::processed_data_accessor::ProcessedDataAccessor;
+use aperf::profiling::Profiler;
 use std::collections::HashMap;
 
 use super::test_helpers::{create_processed_data, DataFindingsExt};
@@ -23,13 +22,9 @@ fn create_key_value_data(group: &str, key: &str, value: Option<&str>) -> KeyValu
 fn create_profiling_data(metadata: Vec<KeyValueData>) -> ProfilingData {
     let mut profilers = HashMap::new();
     for (i, data) in metadata.into_iter().enumerate() {
-        profilers.insert(
-            format!("profile_{}", i),
-            Profiler {
-                metadata: data,
-                ..Default::default()
-            },
-        );
+        let mut profiler = Profiler::new_with_block_width(0, 20);
+        profiler.metadata = data;
+        profilers.insert(format!("profile_{}", i), profiler);
     }
     ProfilingData { profilers }
 }

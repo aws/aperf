@@ -1,6 +1,13 @@
 import React from "react";
 import { useReportState } from "../../ReportStateProvider";
-import { FlamegraphNode, frameMatches, matchBaselineStacks, strippedFrameName, useHorizontalZoom } from "./utils";
+import {
+  FlamegraphNode,
+  FlamegraphWindow,
+  MIN_RENDER_WIDTH_PX,
+  frameMatches,
+  strippedFrameName,
+  useHorizontalZoom,
+} from "./utils";
 import {
   FRAME_TYPE_LABELS,
   defaultFlamegraphColor,
@@ -12,18 +19,21 @@ import {
 } from "./colors";
 
 const FLAMEGRAPH_ROW_HEIGHT = 18;
-const MIN_RENDER_WIDTH_PX = 0.5;
 
 interface Props {
   readonly flatNodes: FlamegraphNode[];
   readonly flamegraphRoot: FlamegraphNode | null;
   readonly containerWidth: number;
-  // Baseline flamegraph while diffing; null when its selection has no samples.
-  readonly baselineRoot: FlamegraphNode | null;
+  // [baseline, current] samples of every drawn node's stack while diffing, and the baseline's samples.
+  readonly stackCounts: Map<FlamegraphNode, [number, number]> | null;
+  readonly baselineTotal: number;
   readonly diffing: boolean;
   readonly searchRe: RegExp | null;
   readonly zoomedNode: FlamegraphNode | null;
   readonly setZoomedNode: (node: FlamegraphNode | null) => void;
+  // Horizontal window within the zoomed node (or root), which the flamegraph is built for.
+  readonly view: FlamegraphWindow | null;
+  readonly setView: React.Dispatch<React.SetStateAction<FlamegraphWindow | null>>;
   readonly setTooltip: (t: { x: number; y: number; text: string } | null) => void;
 }
 
@@ -31,11 +41,14 @@ export function FlamegraphCanvas({
   flatNodes,
   flamegraphRoot,
   containerWidth,
-  baselineRoot,
+  stackCounts,
+  baselineTotal,
   diffing,
   searchRe,
   zoomedNode,
   setZoomedNode,
+  view,
+  setView,
   setTooltip,
 }: Props) {
   const { darkMode } = useReportState();
@@ -56,27 +69,37 @@ export function FlamegraphCanvas({
     return max + 1;
   }, [flatNodes, zoomedNode]);
 
-  const flamegraphHeight = maxDepth * FLAMEGRAPH_ROW_HEIGHT;
+  // The flamegraph is built for the horizontal window, so keep the tallest height while one is set,
+  // and panning doesn't clamp the scroll position
+  const [tallestDepth, setTallestDepth] = React.useState(0);
+  React.useEffect(() => {
+    setTallestDepth((depth) => (view ? Math.max(depth, maxDepth) : maxDepth));
+  }, [view, maxDepth]);
+  const flamegraphHeight = (view ? Math.max(maxDepth, tallestDepth) : maxDepth) * FLAMEGRAPH_ROW_HEIGHT;
 
-  // Horizontal zoom/pan within the zoomed node (or root), reset whenever that changes.
+  // Horizontal zoom/pan within the zoomed node (or root); the panel resets it whenever that changes.
   const baseX = zoomedNode ? zoomedNode.x : 0;
   const baseW = zoomedNode ? zoomedNode.w : (flamegraphRoot?.totalSamples ?? 0);
-  const { viewX, viewW, resetView, onMouseDown, consumeDrag } = useHorizontalZoom(canvasRef, baseX, baseW);
-  React.useEffect(() => resetView(), [zoomedNode, flamegraphRoot, resetView]);
+  const { viewX, viewW, resetView, onMouseDown, consumeDrag } = useHorizontalZoom(
+    canvasRef,
+    baseX,
+    baseW,
+    view,
+    setView,
+  );
 
   // Precompute per-node " (baseline, compare)"
   const nodeDiff = React.useMemo(() => {
-    if (!diffing || !flamegraphRoot) return null;
-    const counts = matchBaselineStacks(flamegraphRoot, baselineRoot);
+    if (!diffing || !flamegraphRoot || !stackCounts) return null;
     const curTotal = flamegraphRoot.totalSamples || 1;
-    const baseTotal = baselineRoot?.totalSamples || 1;
+    const baseTotal = baselineTotal || 1;
     const fmt = new Intl.NumberFormat();
     const suffixes = new Map<FlamegraphNode, string>();
     const deltas = new Map<FlamegraphNode, number>();
     let maxAbs = 0;
     for (const node of flatNodes) {
       if (node.depth === 0) continue;
-      const [base, cur] = counts.get(node) ?? [0, 0];
+      const [base, cur] = stackCounts.get(node) ?? [0, 0];
       suffixes.set(node, ` (${fmt.format(base)}, ${fmt.format(cur)})`);
       const d = cur / curTotal - base / baseTotal;
       // Same noise floor as Top Functions; d is a fraction, the floor is in percentage points.
@@ -90,7 +113,7 @@ export function FlamegraphCanvas({
       for (const [node, d] of deltas) normalized.set(node, d / maxAbs);
     }
     return { suffixes, deltas: normalized };
-  }, [flatNodes, flamegraphRoot, baselineRoot, diffing]);
+  }, [flatNodes, flamegraphRoot, stackCounts, baselineTotal, diffing]);
   const nodeDeltaMap = nodeDiff?.deltas ?? null;
   const labelSuffixes = nodeDiff?.suffixes ?? null;
 

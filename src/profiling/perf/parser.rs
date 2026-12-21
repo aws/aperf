@@ -1,11 +1,12 @@
-use crate::data::common::data_formats::{Profiler, ProfilingData};
+use crate::data::common::data_formats::ProfilingData;
+use crate::data_collection::InitParams;
 use crate::profiling::perf::off_cpu::{self, OffCpuCapture, OffCpuEvent};
 use crate::profiling::perf::{
     clock_ns, PerfSample, PERF_CONTEXT_MAX, PERF_CONTEXT_USER, PERF_RECORD_MISC_FORK_EXEC,
 };
 use crate::profiling::symbols::symbol_resolver::SymbolResolver;
 use crate::profiling::symbols::Symbol;
-use crate::profiling::ThreadState;
+use crate::profiling::{Profiler, ThreadState};
 use linux_perf_data::{PerfFile, PerfFileReader, PerfFileRecord};
 use linux_perf_event_reader::{EventRecord, Mmap2FileId, RawData, SampleRecord};
 use log::{debug, error, warn};
@@ -35,19 +36,22 @@ pub struct OffCpuInputs<'a> {
 /// Parse the raw Perf profile once and build both the cpu and (when off-CPU events are present)
 /// the off_cpu Profilers in a single chronological pass, interleaving the off-CPU events into the
 /// perf.data walk so each resolves against the resolver state at its own timestamp.
-pub fn build_profiling_data(on_cpu: OnCpuInputs, off_cpu: Option<OffCpuInputs>) -> ProfilingData {
+pub fn build_profiling_data(
+    init_params: &InitParams,
+    on_cpu: OnCpuInputs,
+    off_cpu: Option<OffCpuInputs>,
+) -> ProfilingData {
     debug!("Start parsing raw Perf profile...");
 
     let perf_parse_start_time = Instant::now();
 
-    let mut cpu_profiler = Profiler::new(on_cpu.start_time_ms);
-    let mut off_cpu_profiler = match &off_cpu {
-        Some(off_cpu) => Profiler {
-            block_width_ms: off_cpu.capture.block_width_ms,
-            ..Profiler::new(off_cpu.capture.start_time_ms)
-        },
-        None => Profiler::default(),
-    };
+    let mut cpu_profiler = Profiler::new(on_cpu.start_time_ms, init_params);
+    let mut off_cpu_profiler = off_cpu.as_ref().map(|off_cpu| {
+        Profiler::new_with_block_width(
+            off_cpu.capture.start_time_ms,
+            off_cpu.capture.block_width_ms,
+        )
+    });
     let mut cpu_output_file = open_events_file(on_cpu.events_output_path, "Perf");
     let mut off_cpu_output_file = open_events_file(
         off_cpu
@@ -72,7 +76,9 @@ pub fn build_profiling_data(on_cpu: OnCpuInputs, off_cpu: Option<OffCpuInputs>) 
         if let Some(file) = off_cpu_output_file.as_mut() {
             let _ = writeln!(file, "{}|{}|{}|{}", ts_ms, pid, samples, frames.join(";"));
         }
-        off_cpu_profiler.insert_stack_batch("off_cpu", ThreadState::None, &frames, &splits);
+        if let Some(off_cpu_profiler) = off_cpu_profiler.as_mut() {
+            off_cpu_profiler.insert_stack_batch("off_cpu", ThreadState::None, &frames, &splits);
+        }
     };
 
     let num_parsed_samples = parse_perf_data(
@@ -88,13 +94,17 @@ pub fn build_profiling_data(on_cpu: OnCpuInputs, off_cpu: Option<OffCpuInputs>) 
     );
 
     let mut profiling_data = ProfilingData::default();
+    cpu_profiler.finish_build();
     profiling_data
         .profilers
         .insert(String::from("cpu"), cpu_profiler);
-    if off_cpu_count > 0 {
-        profiling_data
-            .profilers
-            .insert(String::from("off_cpu"), off_cpu_profiler);
+    if let Some(mut off_cpu_profiler) = off_cpu_profiler {
+        if off_cpu_count > 0 {
+            off_cpu_profiler.finish_build();
+            profiling_data
+                .profilers
+                .insert(String::from("off_cpu"), off_cpu_profiler);
+        }
     }
     profiling_data
 }

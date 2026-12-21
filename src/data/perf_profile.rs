@@ -144,6 +144,7 @@ impl CollectData for PerfProfileRaw {
 
         // Parse raw Perf profile and build ProfilingData
         let mut profiling_data = build_profiling_data(
+            init_params,
             OnCpuInputs {
                 raw_data_path: &raw_perf_data_path,
                 start_time_ms: on_cpu_profiler.start_time_ms(),
