@@ -9,19 +9,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use {
-    crate::data::common::utils::get_sub_process_duration_seconds,
     crate::data::CollectData,
     crate::data_collection::InitParams,
     crate::profiling::perf::off_cpu::{self, OffCpuProfiler},
+    crate::profiling::perf::on_cpu::{self, OnCpuProfiler},
     crate::profiling::perf::parser::{build_profiling_data, OffCpuInputs, OnCpuInputs},
-    crate::run_command,
-    crate::PDError,
-    chrono::Utc,
-    log::{debug, error, warn},
-    nix::{sys::signal, unistd, unistd::Pid},
-    std::process::Stdio,
+    log::{error, warn},
+    nix::sys::signal::Signal,
     std::str::FromStr,
-    std::{process::Child, sync::Mutex},
 };
 
 // Dummy struct used to maintain the Data enum order after the flamegraph
@@ -46,20 +41,6 @@ impl CollectData for FlamegraphRaw {
     }
 }
 
-#[cfg(target_os = "linux")]
-lazy_static! {
-    pub static ref PERF_CHILD: Mutex<Option<Child>> = Mutex::new(None);
-    pub static ref PROFILE_START_TIME_MS: Mutex<i64> = Mutex::new(0);
-}
-
-fn raw_perf_profile_path(run_data_dir: &PathBuf, profile_type: &str) -> PathBuf {
-    run_data_dir.join(format!("raw_perf_{profile_type}_profile"))
-}
-
-fn raw_perf_on_cpu_profile_path(run_data_dir: &PathBuf) -> PathBuf {
-    raw_perf_profile_path(run_data_dir, "cpu")
-}
-
 fn perf_profiler_event_output_path(run_data_dir: &PathBuf) -> PathBuf {
     run_data_dir.join("parsed_perf_data.out")
 }
@@ -77,6 +58,9 @@ pub struct PerfProfileRaw {
     pub data: String,
     #[cfg(target_os = "linux")]
     #[serde(skip)]
+    on_cpu_profiler: Option<OnCpuProfiler>,
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
     off_cpu_profiler: Option<OffCpuProfiler>,
 }
 
@@ -85,6 +69,7 @@ impl PerfProfileRaw {
     pub fn new() -> Self {
         PerfProfileRaw {
             data: String::new(),
+            on_cpu_profiler: None,
             off_cpu_profiler: None,
         }
     }
@@ -93,89 +78,21 @@ impl PerfProfileRaw {
 #[cfg(target_os = "linux")]
 impl CollectData for PerfProfileRaw {
     fn prepare_data_collector(&mut self, init_params: &InitParams) -> Result<()> {
-        let is_root = unistd::geteuid().is_root();
-
-        // Check kernel configs for the following perf command
-        if !is_root {
-            //  Check kernel.perf_event_paranoid
-            // -1: Allow use of almost all events by all users (mmap perf_event_open for hotline)
-            //  0: Allow CPU event Data
-            //          Disallow ftrace function tracepoint by users without CAP_SYS_ADMIN
-            //          Disallow raw tracepoint access by users without CAP_SYS_ADMIN
-            //  1: Allow Kernel Profiling (perf will fail, but generate 0 byte perf.data)
-            //          Disallow CPU event access by users without CAP_SYS_ADMIN
-            //  2: Disallow everything (perf will fail, but generate 0 byte perf.data)
-            //          Disallow kernel profiling by users without CAP_SYS_ADMIN
-            let paranoid_value = fs::read_to_string("/proc/sys/kernel/perf_event_paranoid")?
-                .trim()
-                .parse::<i32>()
-                .unwrap_or(4);
-            if paranoid_value > 0 {
-                warn!("kernel.perf_event_paranoid is not <=0, which disallows access to CPU event data. Run `sudo sysctl -w kernel.perf_event_paranoid=-1`");
-            }
-
-            //  Check kernel.kptr_restrict
-            //  0: the address is hashed before printing. (This is the equivalent to %p.)
-            //  1: (symbols skewed if not root) kernel pointers replaced with 0's unless the user has CAP_SYSLOG.
-            //  2: (symbols may be skewed, perf may fail even with root on older perf) kernel pointers replaced with 0's regardless of privileges.
-            let kptr_value = fs::read_to_string("/proc/sys/kernel/kptr_restrict")?
-                .trim()
-                .parse::<i32>()
-                .unwrap_or(-1);
-            if kptr_value > 0 {
-                warn!("kernel.kptr_restrict is not 0, which may result in missing kernel symbols. Run `sudo sysctl -w kernel.kptr_restrict=0`");
-            }
-        }
-
-        *PROFILE_START_TIME_MS.lock().unwrap() = Utc::now().timestamp_millis();
-
         // Load before spawning perf, so a load failure is fatal without leaving a perf child.
         if init_params.collect_off_cpu {
             self.off_cpu_profiler = Some(OffCpuProfiler::load(init_params)?);
         }
 
-        match run_command(
-            "perf",
-            [
-                "record",
-                "-a",
-                "-q",
-                "-g",
-                "-k",
-                "1",
-                "-F",
-                &init_params.perf_frequency.to_string(),
-                "-e",
-                "cpu-clock:pppH",
-                "-o",
-                &raw_perf_on_cpu_profile_path(&init_params.run_data_dir).to_string_lossy(),
-                "--",
-                "sleep",
-                &get_sub_process_duration_seconds(init_params).to_string(),
-            ],
-            Stdio::null(),
-            Stdio::inherit(),
-        ) {
-            Err(e) => Err(PDError::DependencyError(format!(
-                "Skipping Perf profile collection due to: {}",
-                e
-            ))
-            .into()),
-            Ok(mut child) => {
-                debug!("Recording Perf profiling data.");
-                if let Some(off_cpu) = self.off_cpu_profiler.as_mut() {
-                    if let Err(e) = off_cpu.attach(&init_params.run_data_dir) {
-                        // SIGTERM, not SIGKILL, so perf reaps its sleep child before exiting.
-                        let _ =
-                            signal::kill(Pid::from_raw(child.id() as i32), signal::Signal::SIGTERM);
-                        let _ = child.wait();
-                        return Err(e);
-                    }
-                }
-                *PERF_CHILD.lock().unwrap() = Some(child);
-                Ok(())
+        let mut on_cpu_profiler = OnCpuProfiler::start(init_params)?;
+        if let Some(off_cpu) = self.off_cpu_profiler.as_mut() {
+            if let Err(e) = off_cpu.attach(&init_params.run_data_dir) {
+                // SIGTERM, not SIGKILL, so perf reaps its sleep child before exiting.
+                let _ = on_cpu_profiler.stop(Signal::SIGTERM);
+                return Err(e);
             }
         }
+        self.on_cpu_profiler = Some(on_cpu_profiler);
+        Ok(())
     }
 
     fn collect_data(&mut self, _init_params: &InitParams) -> Result<()> {
@@ -186,11 +103,9 @@ impl CollectData for PerfProfileRaw {
     }
 
     fn finish_data_collection(&mut self, init_params: &InitParams) -> Result<()> {
-        let mut child = PERF_CHILD.lock().unwrap();
-        match child.as_ref() {
-            None => return Ok(()),
-            Some(_) => {}
-        }
+        let Some(mut on_cpu_profiler) = self.on_cpu_profiler.take() else {
+            return Ok(());
+        };
 
         // Stop off-CPU before perf, so perf.data's mmap/exec records cover every off-CPU event.
         let off_cpu_enabled = self.off_cpu_profiler.is_some();
@@ -204,18 +119,10 @@ impl CollectData for PerfProfileRaw {
             }
         });
 
-        signal::kill(
-            Pid::from_raw(child.as_mut().unwrap().id() as i32),
-            signal::Signal::from_str(&init_params.end_signal).unwrap_or(signal::Signal::SIGTERM),
-        )?;
-
-        debug!("Waiting for perf profile collection to complete...");
-        match child.as_mut().unwrap().wait() {
-            Err(e) => {
-                error!("'perf' did not exit successfully: {}", e);
-                return Ok(());
-            }
-            Ok(_) => debug!("'perf record' executed successfully."),
+        let signal = Signal::from_str(&init_params.end_signal).unwrap_or(Signal::SIGTERM);
+        if let Err(e) = on_cpu_profiler.stop(signal) {
+            error!("'perf' did not exit successfully: {e}");
+            return Ok(());
         }
 
         let event_output_path_buf = perf_profiler_event_output_path(&init_params.run_data_dir);
@@ -232,14 +139,14 @@ impl CollectData for PerfProfileRaw {
             None
         };
 
-        let raw_perf_data_path = raw_perf_on_cpu_profile_path(&init_params.run_data_dir);
+        let raw_perf_data_path = on_cpu::raw_data_path(&init_params.run_data_dir);
         let raw_off_cpu_data_path = off_cpu::events_file_path(&init_params.run_data_dir);
 
         // Parse raw Perf profile and build ProfilingData
         let mut profiling_data = build_profiling_data(
             OnCpuInputs {
                 raw_data_path: &raw_perf_data_path,
-                start_time_ms: *PROFILE_START_TIME_MS.lock().unwrap(),
+                start_time_ms: on_cpu_profiler.start_time_ms(),
                 events_output_path: event_output_path,
             },
             off_cpu_result.as_ref().map(|capture| OffCpuInputs {

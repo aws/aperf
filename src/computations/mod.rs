@@ -1,3 +1,5 @@
+pub mod version;
+
 use serde::{Deserialize, Serialize, Serializer};
 use strum_macros::Display;
 

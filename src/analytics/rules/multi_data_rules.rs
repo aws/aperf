@@ -1,6 +1,7 @@
 use crate::analytics::{
     AnalyticalFinding, DataFindings, MultiDataAnalyticalRule, MultiDataAnalyze, Score,
 };
+use crate::computations::version::Version;
 use crate::data::common::data_formats::ProcessedData;
 use crate::data::common::processed_data_accessor::ProcessedDataAccessor;
 use crate::data::common::utils::is_metal_instance_type;
@@ -11,7 +12,6 @@ use crate::data::systeminfo::SystemInfo;
 use crate::data::vmstat::Vmstat;
 use crate::get_data_name_from_type;
 use std::collections::HashMap;
-use versions::Versioning;
 
 // TODO: implement key-value data
 const PREEMPT_LAZY_MESSAGE: &str = "Linux 7.0 changed the default preemption model to PREEMPT_LAZY. If you observe unexpected performance differences, consider setting the preemption model to PREEMPT_NONE via kernel boot parameter (preempt=none) or kernel config (CONFIG_PREEMPT_NONE=y), or implementing rseq (restartable sequences) in the application's hot functions. See: https://lore.kernel.org/all/20260403191942.21410-1-dipiets@amazon.it/T/#t";
@@ -46,7 +46,7 @@ impl MultiDataAnalyze for PreemptLazyDetectedRule {
                 None => continue,
             };
 
-            if Versioning::new(version).is_none_or(|v| v < Versioning::new("7").unwrap()) {
+            if !Version::new(version).at_least("7") {
                 continue;
             }
 
@@ -120,8 +120,7 @@ impl MultiDataAnalyze for LowPerfEventMuxIntervalRule {
                 .is_some_and(is_metal_instance_type);
             let is_kernel_6_2_or_newer = processed_data_accessor
                 .key_value_value_by_key(systeminfo, run_name, "Kernel Version")
-                .and_then(Versioning::new)
-                .is_some_and(|v| v >= Versioning::new("6.2").unwrap());
+                .is_some_and(|version| Version::new(version).at_least("6.2"));
             if is_metal && is_kernel_6_2_or_newer {
                 continue;
             }
@@ -162,38 +161,25 @@ impl MultiDataAnalyze for LowPerfEventMuxIntervalRule {
 const LARGE_FOLIO_COMPACTION_MESSAGE: &str = "Since Linux 6.6, buffered writes to file systems with large folio support ask for large blocks of memory. When memory is fragmented, for example by unmovable page tables, the writer stalls in direct compaction. Commit 0e05a469c294 fixes this in Linux 7.4-rc2, 7.3.5, 6.18.66 and 6.12.120; distribution kernels may include it under an older version. See: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=0e05a469c294";
 
 /// First release of each stable branch with commit 0e05a469c294.
-const LARGE_FOLIO_FIX_STABLE_RELEASES: [((u64, u64), u64); 3] =
-    [((6, 12), 120), ((6, 18), 66), ((7, 3), 5)];
+const LARGE_FOLIO_FIX_STABLE_RELEASES: [(&str, &str); 3] =
+    [("6.12", "6.12.120"), ("6.18", "6.18.66"), ("7.3", "7.3.5")];
 
 const LARGE_FOLIO_MIN_COMPACT_STALL_AVG: f64 = 2.0;
 const LARGE_FOLIO_MIN_PAGE_TABLE_PERCENT: f64 = 20.0;
 
 /// 6.6 or later and, by version number, older than the fixed release on its branch.
 fn lacks_large_folio_compaction_fix(version: &str) -> bool {
-    let numeric_end = version
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(version.len());
-    let mut numbers = version[..numeric_end]
-        .split('.')
-        .map(|n| n.parse::<u64>().ok());
-    let (Some(Some(major)), Some(Some(minor))) = (numbers.next(), numbers.next()) else {
+    let version = Version::new(version);
+    if !version.at_least("6.6") || version.at_least("7.5") {
         return false;
-    };
-    let sublevel = numbers.next().flatten().unwrap_or(0);
-    let release_candidate = version[numeric_end..]
-        .strip_prefix("-rc")
-        .and_then(|rc| rc.split(|c: char| !c.is_ascii_digit()).next())
-        .and_then(|n| n.parse::<u64>().ok());
-
-    match (major, minor) {
-        branch if branch < (6, 6) => false,
-        (7, 4) => release_candidate == Some(1),
-        branch if branch > (7, 4) => false,
-        branch => LARGE_FOLIO_FIX_STABLE_RELEASES
-            .iter()
-            .find(|(fixed_branch, _)| *fixed_branch == branch)
-            .is_none_or(|(_, fixed_sublevel)| sublevel < *fixed_sublevel),
     }
+    if version.at_least("7.4") {
+        return version.release_candidate() == Some(1);
+    }
+    LARGE_FOLIO_FIX_STABLE_RELEASES
+        .iter()
+        .find(|(branch, _)| version.at_least(branch) && version.at_most(branch))
+        .is_none_or(|(_, fixed_release)| !version.at_least(fixed_release))
 }
 
 /// Fires when the kernel predates commit 0e05a469c294, processes keep stalling in direct
@@ -734,11 +720,10 @@ mod tests {
 
     #[test]
     fn large_folio_message_lists_every_fixed_release() {
-        for ((major, minor), sublevel) in LARGE_FOLIO_FIX_STABLE_RELEASES {
-            let release = format!("{major}.{minor}.{sublevel}");
+        for (_, fixed_release) in LARGE_FOLIO_FIX_STABLE_RELEASES {
             assert!(
-                LARGE_FOLIO_COMPACTION_MESSAGE.contains(&release),
-                "{release}"
+                LARGE_FOLIO_COMPACTION_MESSAGE.contains(fixed_release),
+                "{fixed_release}"
             );
         }
         assert!(LARGE_FOLIO_COMPACTION_MESSAGE.contains("7.4-rc2"));

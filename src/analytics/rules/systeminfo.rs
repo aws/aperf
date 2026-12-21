@@ -2,6 +2,7 @@ use crate::analytics::rule_templates::key_value_key_run_comparison_rule::key_val
 use crate::analytics::AnalyticalRule;
 use crate::analytics::KeyValueKeyRunComparisonRule;
 use crate::analytics::Score;
+use crate::computations::version::Version;
 use crate::data::systeminfo::SystemInfo;
 use crate::data::AnalyzeData;
 
@@ -11,6 +12,7 @@ impl AnalyzeData for SystemInfo {
             key_value_key_run_comparison! {
                 name: "Kernel Version Mismatch",
                 key: "Kernel Version",
+                compare_as: Version::new,
                 score: Score::Critical,
                 message: "Kernel Versions between runs are different. Make sure the difference is intended.",
             },

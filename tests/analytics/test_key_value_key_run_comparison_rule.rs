@@ -2,6 +2,8 @@ use aperf::analytics::key_value_key_run_comparison_rule::KeyValueKeyRunCompariso
 use aperf::analytics::{Analyze, DataFindings, Score, BASE_RUN_NAME};
 use aperf::data::common::data_formats::AperfData;
 use aperf::data::common::processed_data_accessor::ProcessedDataAccessor;
+use aperf::data::systeminfo::SystemInfo;
+use aperf::data::AnalyzeData;
 
 use super::test_helpers::{create_key_value_data, create_processed_data, DataFindingsExt};
 
@@ -26,6 +28,7 @@ fn test_values_match_across_runs() {
     let rule = KeyValueKeyRunComparisonRule {
         rule_name: "test_rule",
         key: "test_key",
+        same_value: |value, base_value| value == base_value,
         score: Score::Bad.as_f64(),
         message: "Test message",
     };
@@ -57,6 +60,7 @@ fn test_values_differ_across_runs() {
     let rule = KeyValueKeyRunComparisonRule {
         rule_name: "test_rule",
         key: "test_key",
+        same_value: |value, base_value| value == base_value,
         score: Score::Bad.as_f64(),
         message: "Test message",
     };
@@ -89,6 +93,7 @@ fn test_key_missing_in_non_base_run() {
     let rule = KeyValueKeyRunComparisonRule {
         rule_name: "test_rule",
         key: "test_key",
+        same_value: |value, base_value| value == base_value,
         score: Score::Bad.as_f64(),
         message: "Test message",
     };
@@ -121,6 +126,7 @@ fn test_key_missing_in_base_run() {
     let rule = KeyValueKeyRunComparisonRule {
         rule_name: "test_rule",
         key: "test_key",
+        same_value: |value, base_value| value == base_value,
         score: Score::Bad.as_f64(),
         message: "Test message",
     };
@@ -154,6 +160,7 @@ fn test_multiple_non_base_runs() {
     let rule = KeyValueKeyRunComparisonRule {
         rule_name: "test_rule",
         key: "test_key",
+        same_value: |value, base_value| value == base_value,
         score: Score::Bad.as_f64(),
         message: "Test message",
     };
@@ -167,6 +174,45 @@ fn test_multiple_non_base_runs() {
 
     assert_eq!(findings.num_runs_with_findings(), 1);
     assert!(!findings.has_findings_for_run("run1"));
+    assert!(!findings.has_findings_for_run("run2"));
+    assert!(findings.has_findings_for_run("run3"));
+}
+
+#[test]
+fn test_kernel_versions_differing_only_in_cpu_architecture_match() {
+    set_base_run("run1");
+
+    let kernel_version = |version| create_key_value_data(vec![("Kernel Version", version)]);
+    let mut processed_data = create_processed_data(
+        "systeminfo",
+        vec![
+            (
+                "run1",
+                AperfData::KeyValue(kernel_version("6.12.120-145.219.amzn2023.aarch64")),
+            ),
+            (
+                "run2",
+                AperfData::KeyValue(kernel_version("6.12.120-145.219.amzn2023.x86_64")),
+            ),
+            (
+                "run3",
+                AperfData::KeyValue(kernel_version("6.12.121-146.220.amzn2023.x86_64")),
+            ),
+        ],
+    );
+
+    // The real Kernel Version Mismatch rule; the other systeminfo rules have no data here
+    let mut findings = DataFindings::default();
+    let mut processed_data_accessor = ProcessedDataAccessor::new();
+    for rule in SystemInfo::new().get_analytical_rules() {
+        rule.analyze(
+            &mut findings,
+            &mut processed_data,
+            &mut processed_data_accessor,
+        );
+    }
+
+    assert_eq!(findings.num_runs_with_findings(), 1);
     assert!(!findings.has_findings_for_run("run2"));
     assert!(findings.has_findings_for_run("run3"));
 }

@@ -52,8 +52,7 @@ impl ElfBuildIds {
 
         let home = std::env::var("HOME").ok()?;
 
-        // The primary location where Perf writes the elf file to during capture:
-        // ~/.debug/<path>/<buildid>/elf
+        // Where perf without --buildid-mmap caches each hit binary: ~/.debug/<path>/<buildid>/elf
         let mut original_elf_file_path = PathBuf::from(&home)
             .join(".debug")
             .join(elf_file_path.trim_start_matches('/'))

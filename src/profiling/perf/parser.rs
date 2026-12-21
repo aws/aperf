@@ -7,7 +7,7 @@ use crate::profiling::symbols::symbol_resolver::SymbolResolver;
 use crate::profiling::symbols::Symbol;
 use crate::profiling::ThreadState;
 use linux_perf_data::{PerfFile, PerfFileReader, PerfFileRecord};
-use linux_perf_event_reader::{EventRecord, RawData, SampleRecord};
+use linux_perf_event_reader::{EventRecord, Mmap2FileId, RawData, SampleRecord};
 use log::{debug, error, warn};
 use std::collections::HashMap;
 use std::env;
@@ -229,12 +229,17 @@ fn parse_perf_data(
                         );
                     }
                     EventRecord::Mmap2(mmap2) => {
+                        let path = rawdata_to_string(&mmap2.path);
+                        // With --buildid-mmap, the Build-IDs are here instead of in the header.
+                        if let Mmap2FileId::BuildId(build_id) = &mmap2.file_id {
+                            symbol_resolver.add_build_id(&path, build_id);
+                        }
                         symbol_resolver.add_mmap(
                             mmap2.pid,
                             mmap2.address,
                             mmap2.length,
                             mmap2.page_offset,
-                            rawdata_to_string(&mmap2.path),
+                            path,
                         );
                     }
                     EventRecord::Comm(comm) => {
