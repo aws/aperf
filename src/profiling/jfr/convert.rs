@@ -1,6 +1,7 @@
-use crate::data::common::data_formats::{KeyValueData, Profiler};
+use crate::data::common::data_formats::KeyValueData;
+use crate::data_collection::InitParams;
 use crate::profiling::jfr::{ExecSampleType, JfrEvent, JfrReader};
-use crate::profiling::{FrameType, ThreadState};
+use crate::profiling::{FrameType, Profiler, ThreadState};
 use anyhow::Result;
 use chrono::{TimeZone, Utc};
 use log::{debug, warn};
@@ -15,6 +16,7 @@ use std::time::Instant;
 /// APerf data Profiler.
 pub fn build_java_profiler_data(
     jfr_path: &Path,
+    init_params: &InitParams,
     events_output_path: Option<&Path>,
 ) -> Result<Profiler> {
     debug!("Start parsing raw JFR records...");
@@ -57,7 +59,7 @@ pub fn build_java_profiler_data(
     // Cache: method_id -> its saved-event stack frame line, up to the line number
     let mut event_frame_line_cache: HashMap<i64, String> = HashMap::new();
 
-    let mut profiler = Profiler::new(reader.start_nanos / 1_000_000);
+    let mut profiler = Profiler::new(reader.start_nanos / 1_000_000, init_params);
 
     if let Some(file) = events_output_file.as_mut() {
         let _ = write_jfr_out_header(file, &reader);
@@ -98,7 +100,7 @@ pub fn build_java_profiler_data(
                             .unwrap_or("");
                         (
                             ptype,
-                            ThreadState::from_str(state_name),
+                            ThreadState::from_jfr_name(state_name),
                             e.samples.max(1) as u64,
                             reader.chunk_info.ticks_to_nanos(e.time_span),
                         )
@@ -177,6 +179,7 @@ pub fn build_java_profiler_data(
         jfr_parse_start_time.elapsed()
     );
 
+    profiler.finish_build();
     Ok(profiler)
 }
 

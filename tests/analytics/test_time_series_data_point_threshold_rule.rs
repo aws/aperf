@@ -6,7 +6,10 @@ use aperf::computations::Comparator;
 use aperf::data::common::data_formats::AperfData;
 use aperf::data::common::processed_data_accessor::ProcessedDataAccessor;
 
-use super::test_helpers::{create_processed_data, create_time_series_data, DataFindingsExt};
+use super::test_helpers::{
+    create_accessor_with_time_ranges, create_processed_data, create_time_series_data,
+    DataFindingsExt,
+};
 
 #[test]
 fn test_no_data_points_exceed_threshold() {
@@ -280,23 +283,19 @@ fn test_time_range_filters_data_points() {
     );
     assert_eq!(findings.num_runs_with_findings(), 1);
 
-    // Time range 0:2 → only [10,20] → no finding
-    let mut accessor = ProcessedDataAccessor::from_time_ranges(
+    // Time range 0:2 → only [10,20,30] → no finding
+    let mut accessor = create_accessor_with_time_ranges(
         HashMap::from([("run1".to_string(), 0)]),
         HashMap::from([("run1".to_string(), 2)]),
-        HashMap::new(),
-        HashMap::new(),
     );
     let mut findings2 = DataFindings::default();
     rule.analyze(&mut findings2, &mut processed_data, &mut accessor);
     assert_eq!(findings2.num_runs_with_findings(), 0);
 
-    // Time range 3:5 → [60,70] → finding
-    let mut accessor2 = ProcessedDataAccessor::from_time_ranges(
+    // Time range 3:5 → [60,70,80] → finding
+    let mut accessor2 = create_accessor_with_time_ranges(
         HashMap::from([("run1".to_string(), 3)]),
         HashMap::from([("run1".to_string(), 5)]),
-        HashMap::new(),
-        HashMap::new(),
     );
     let mut findings3 = DataFindings::default();
     rule.analyze(&mut findings3, &mut processed_data, &mut accessor2);
@@ -342,8 +341,8 @@ fn test_time_range_multi_run() {
     );
     assert_eq!(findings.num_runs_with_findings(), 3);
 
-    // Time range 0:1 → only run3 has a spike (60)
-    let mut accessor = ProcessedDataAccessor::from_time_ranges(
+    // Time range 0:1 → only run3 has spikes (60,70)
+    let mut accessor = create_accessor_with_time_ranges(
         HashMap::from([
             ("run1".to_string(), 0),
             ("run2".to_string(), 0),
@@ -354,16 +353,14 @@ fn test_time_range_multi_run() {
             ("run2".to_string(), 1),
             ("run3".to_string(), 1),
         ]),
-        HashMap::new(),
-        HashMap::new(),
     );
     let mut findings2 = DataFindings::default();
     rule.analyze(&mut findings2, &mut processed_data, &mut accessor);
     assert_eq!(findings2.num_runs_with_findings(), 1);
     assert!(findings2.has_findings_for_run("run3"));
 
-    // Time range 4:5 → only run2 has a spike (80)
-    let mut accessor2 = ProcessedDataAccessor::from_time_ranges(
+    // Time range 4:5 → only run2 has spikes (80,90)
+    let mut accessor2 = create_accessor_with_time_ranges(
         HashMap::from([
             ("run1".to_string(), 4),
             ("run2".to_string(), 4),
@@ -374,8 +371,6 @@ fn test_time_range_multi_run() {
             ("run2".to_string(), 5),
             ("run3".to_string(), 5),
         ]),
-        HashMap::new(),
-        HashMap::new(),
     );
     let mut findings3 = DataFindings::default();
     rule.analyze(&mut findings3, &mut processed_data, &mut accessor2);
@@ -383,7 +378,7 @@ fn test_time_range_multi_run() {
     assert!(findings3.has_findings_for_run("run2"));
 
     // Per-run time ranges: run1=2:3, run2=4:5, run3=3:5 → run1 and run2 have findings, run3 doesn't
-    let mut accessor3 = ProcessedDataAccessor::from_time_ranges(
+    let mut accessor3 = create_accessor_with_time_ranges(
         HashMap::from([
             ("run1".to_string(), 2),
             ("run2".to_string(), 4),
@@ -394,8 +389,6 @@ fn test_time_range_multi_run() {
             ("run2".to_string(), 5),
             ("run3".to_string(), 5),
         ]),
-        HashMap::new(),
-        HashMap::new(),
     );
     let mut findings4 = DataFindings::default();
     rule.analyze(&mut findings4, &mut processed_data, &mut accessor3);
@@ -598,11 +591,9 @@ fn test_regex_matching_with_time_range() {
     };
 
     // Time range 0:1 → only cpu_system has spikes
-    let mut accessor = ProcessedDataAccessor::from_time_ranges(
+    let mut accessor = create_accessor_with_time_ranges(
         HashMap::from([("run1".to_string(), 0)]),
         HashMap::from([("run1".to_string(), 1)]),
-        HashMap::new(),
-        HashMap::new(),
     );
     let mut findings = DataFindings::default();
     rule.analyze(&mut findings, &mut processed_data, &mut accessor);
@@ -611,11 +602,9 @@ fn test_regex_matching_with_time_range() {
     assert!(!findings.has_findings_for_metric("run1", "cpu_user"));
 
     // Time range 3:4 → only cpu_user has spikes
-    let mut accessor2 = ProcessedDataAccessor::from_time_ranges(
+    let mut accessor2 = create_accessor_with_time_ranges(
         HashMap::from([("run1".to_string(), 3)]),
         HashMap::from([("run1".to_string(), 4)]),
-        HashMap::new(),
-        HashMap::new(),
     );
     let mut findings2 = DataFindings::default();
     rule.analyze(&mut findings2, &mut processed_data, &mut accessor2);

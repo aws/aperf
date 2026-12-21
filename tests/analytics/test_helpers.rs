@@ -2,6 +2,10 @@ use aperf::computations::Statistics;
 use aperf::data::common::data_formats::{
     AperfData, KeyValueData, KeyValueGroup, ProcessedData, Series, TimeSeriesData, TimeSeriesMetric,
 };
+use aperf::data::common::processed_data_accessor::ProcessedDataAccessor;
+use aperf::data::TimeEnum;
+use chrono::DateTime;
+use std::collections::HashMap;
 
 /// Creates a TimeSeriesData with the specified metrics.
 /// Each metric can have multiple series. The last series in each metric is marked as aggregate.
@@ -125,4 +129,26 @@ impl DataFindingsExt for aperf::analytics::DataFindings {
             .map(|obj| obj.len())
             .unwrap_or(0)
     }
+}
+
+/// Creates an accessor with the FROM and TO of the runs, which are collected from 0 to 100 s.
+pub fn create_accessor_with_time_ranges(
+    per_run_from_time: HashMap<String, i64>,
+    per_run_to_time: HashMap<String, i64>,
+) -> ProcessedDataAccessor {
+    let collection_times = |ms: i64| -> HashMap<String, TimeEnum> {
+        let time = TimeEnum::DateTime(DateTime::from_timestamp_millis(ms).unwrap());
+        per_run_from_time
+            .keys()
+            .chain(per_run_to_time.keys())
+            .map(|run_name| (run_name.clone(), time))
+            .collect()
+    };
+    let (start_times, end_times) = (collection_times(0), collection_times(100_000));
+    ProcessedDataAccessor::from_time_ranges(
+        per_run_from_time,
+        per_run_to_time,
+        start_times,
+        end_times,
+    )
 }

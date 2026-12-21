@@ -1,5 +1,5 @@
 import React from "react";
-import { Profile } from "../../../definitions/types";
+import { PackedProfile } from "../../../definitions/types";
 import { useReportState } from "../../ReportStateProvider";
 import { useProfilePanelState, ViewMode } from "./ProfilePanelStateProvider";
 import { DataType, ProfilingData } from "../../../definitions/types";
@@ -15,13 +15,13 @@ import {
 } from "@cloudscape-design/components";
 import { RunHeader } from "../RunSystemInfo";
 import { ProfilePanelStateProvider } from "./ProfilePanelStateProvider";
-import { useContainerWidth, useHeatmapLayout, useHeatmapSelection } from "./utils";
+import { useContainerWidth, useDecodedProfile, useHeatmapLayout, useHeatmapSelection } from "./utils";
 import { FlamegraphCanvas } from "./FlamegraphCanvas";
 import { HeatmapCanvas, HeatmapInfoBar } from "./Heatmap";
 import { TopFunctionsTable } from "./TopFunctionsTable";
 import { buildKeyValueTable } from "../KeyValueTable";
 import { FrameType, FRAME_TYPE_COLORS, FRAME_TYPE_LABELS, getThemeColors } from "./colors";
-import { FlamegraphNode } from "./utils";
+import { DecodedProfile, FlamegraphNode, FlamegraphWindow } from "./utils";
 import { createProfileViewDerivedValues } from "./profileView";
 import { DataUnavailableBox } from "../StatusBoxes";
 
@@ -55,8 +55,8 @@ function ProfilePanelBody({ dataType, profilerName, selectedProfile }: ProfilePa
 
   // Find base run profile
   const baseRunData = PROCESSED_DATA[dataType]?.runs[RUNS[0]] as ProfilingData | undefined;
-  const baseProfile = baseRunData?.profilers?.[profilerName]?.profiles?.[selectedProfile];
-  const validBaseline = baseProfile && baseProfile.blocks?.length > 0 ? baseProfile : undefined;
+  const baseProfile = baseRunData?.profilers?.[profilerName]?.packed_profiles?.[selectedProfile];
+  const validBaseline = baseProfile && baseProfile.num_blocks > 0 ? baseProfile : undefined;
 
   return (
     <>
@@ -70,7 +70,7 @@ function ProfilePanelBody({ dataType, profilerName, selectedProfile }: ProfilePa
           {RUNS.map((runName, runIdx) => {
             const runData = PROCESSED_DATA[dataType]?.runs[runName] as ProfilingData | undefined;
             const profiler = runData?.profilers?.[profilerName];
-            const profile = profiler?.profiles?.[selectedProfile];
+            const profile = profiler?.packed_profiles?.[selectedProfile];
 
             return (
               <div
@@ -141,11 +141,43 @@ function MetadataTable({ dataType, profilerName }: { readonly dataType: DataType
 }
 
 interface ProfilePanelViewProps {
-  readonly analytics: Profile;
-  readonly baseline?: Profile;
+  readonly analytics: PackedProfile;
+  readonly baseline?: PackedProfile;
   readonly isBaseRun?: boolean;
   readonly startTimeMs: number;
   readonly blockWidthMs: number;
+}
+
+/**
+ * Decodes the profile (and the baseline profile), then renders them with ProfilePanelContent.
+ */
+function ProfilePanelView(props: ProfilePanelViewProps) {
+  const profile = useDecodedProfile(props.analytics);
+  const baselineProfile = useDecodedProfile(props.baseline);
+
+  if (profile instanceof Error) {
+    return <EmptyProfileState message={`The profile could not be decoded: ${profile.message}`} />;
+  }
+  if (!profile) {
+    return (
+      <Box padding="m" textAlign="center">
+        <StatusIndicator type="loading">Decoding the profile</StatusIndicator>
+      </Box>
+    );
+  }
+  // A baseline that is still decoding, or failed to, is no baseline
+  return (
+    <ProfilePanelContent
+      {...props}
+      profile={profile}
+      baselineProfile={baselineProfile instanceof Error ? undefined : baselineProfile}
+    />
+  );
+}
+
+interface ProfilePanelContentProps extends ProfilePanelViewProps {
+  readonly profile: DecodedProfile;
+  readonly baselineProfile?: DecodedProfile;
 }
 
 /**
@@ -153,7 +185,13 @@ interface ProfilePanelViewProps {
  * Renders: info bar → heatmap canvas → flamegraph/top_functions view → tooltip overlay.
  * Reads shared state (search, filter, diff, viewMode) from ProfilePanelContext.
  */
-function ProfilePanelView({ analytics, baseline, isBaseRun, startTimeMs, blockWidthMs }: ProfilePanelViewProps) {
+function ProfilePanelContent({
+  isBaseRun,
+  startTimeMs,
+  blockWidthMs,
+  profile,
+  baselineProfile,
+}: ProfilePanelContentProps) {
   const { darkMode } = useReportState();
   const theme = getThemeColors(darkMode);
 
@@ -164,10 +202,16 @@ function ProfilePanelView({ analytics, baseline, isBaseRun, startTimeMs, blockWi
   const containerWidth = useContainerWidth(containerRef);
 
   const alignedStartTimeMs = startTimeMs - (startTimeMs % blockWidthMs);
-  const numBlocks = analytics.blocks?.length ?? 0;
+  const numBlocks = profile.numBlocks;
 
   const layout = useHeatmapLayout(numBlocks, blockWidthMs, alignedStartTimeMs, containerWidth);
-  const sel = useHeatmapSelection(numBlocks, layout.groupSize, isBaseRun, setBaseRunSelection);
+  const sel = useHeatmapSelection(
+    numBlocks,
+    layout.groupSize,
+    layout.bufferBlocksBefore,
+    isBaseRun,
+    setBaseRunSelection,
+  );
 
   const [tooltip, setTooltip] = React.useState<{ x: number; y: number; text: string } | null>(null);
 
@@ -180,7 +224,15 @@ function ProfilePanelView({ analytics, baseline, isBaseRun, startTimeMs, blockWi
     const fitsBelow = below + el.offsetHeight <= panel.clientHeight;
     el.style.top = `${fitsBelow ? below : Math.max(0, tooltip.y - el.offsetHeight - 10)}px`;
   });
-  const [zoomedNode, setZoomedNode] = React.useState<FlamegraphNode | null>(null);
+
+  // The flamegraph is rebuilt for the zoomed node and the horizontal window, so the zoom is kept as the
+  // node's key. Both reset whenever the flamegraph's samples change.
+  const [zoomKey, setZoomKey] = React.useState<string | null>(null);
+  const [flamegraphWindow, setFlamegraphWindow] = React.useState<FlamegraphWindow | null>(null);
+  React.useEffect(() => {
+    setZoomKey(null);
+    setFlamegraphWindow(null);
+  }, [profile, sel.selection, filterRe, reverse]);
 
   // Derive selections and variables per panel
   const [deriveProfileView] = React.useState(createProfileViewDerivedValues);
@@ -190,14 +242,15 @@ function ProfilePanelView({ analytics, baseline, isBaseRun, startTimeMs, blockWi
     selSamples,
     flamegraphRoot,
     flatNodes,
-    baselineRoot,
+    stackCounts,
+    baselineTotal,
     diffing,
     searchMatches,
     framesList,
     baselineByFrame,
   } = deriveProfileView({
-    profile: analytics,
-    baseline,
+    profile,
+    baseline: baselineProfile,
     filterRe,
     searchRe,
     reverse,
@@ -206,12 +259,21 @@ function ProfilePanelView({ analytics, baseline, isBaseRun, startTimeMs, blockWi
     baselineSelection: sel.baselineSelection,
     baseRunSelection,
     groupSize: layout.groupSize,
+    bufferBlocksBefore: layout.bufferBlocksBefore,
     numDataCells: layout.numDataCells,
+    widthPx: containerWidth,
+    zoomKey,
+    window: flamegraphWindow,
   });
 
-  React.useEffect(() => {
-    setZoomedNode(null);
-  }, [flamegraphRoot]);
+  const zoomedNode = React.useMemo(
+    () => (zoomKey === null ? null : flatNodes.find((node) => node.key === zoomKey) || null),
+    [flatNodes, zoomKey],
+  );
+  const setZoomedNode = React.useCallback((node: FlamegraphNode | null) => {
+    setZoomKey(node ? node.key : null);
+    setFlamegraphWindow(null);
+  }, []);
 
   if (numBlocks === 0) {
     return <EmptyProfileState message="No samples recorded for this profile." />;
@@ -247,18 +309,16 @@ function ProfilePanelView({ analytics, baseline, isBaseRun, startTimeMs, blockWi
       <HeatmapCanvas
         numBlocks={numBlocks}
         numDataCells={layout.numDataCells}
-        totalCells={layout.totalCells}
-        bufferCellsBefore={layout.bufferCellsBefore}
         cellTotals={cellTotals}
         maxCellTotal={maxCellTotal}
         groupSize={layout.groupSize}
+        bufferBlocksBefore={layout.bufferBlocksBefore}
         rowsPerCol={layout.rowsPerCol}
         numColumns={layout.numColumns}
         cellSize={layout.cellSize}
         heatmapGridHeight={layout.heatmapGridHeight}
         blockWidthMs={blockWidthMs}
         alignedStartTimeMs={alignedStartTimeMs}
-        alignedStartMs={layout.alignedStartMs}
         zoom={layout.zoom}
         selection={sel.selection}
         baselineSelection={sel.baselineSelection}
@@ -280,11 +340,14 @@ function ProfilePanelView({ analytics, baseline, isBaseRun, startTimeMs, blockWi
           flatNodes={flatNodes}
           flamegraphRoot={flamegraphRoot}
           containerWidth={containerWidth}
-          baselineRoot={baselineRoot}
+          stackCounts={stackCounts}
+          baselineTotal={baselineTotal}
           diffing={diffing}
           searchRe={searchRe}
           zoomedNode={zoomedNode}
           setZoomedNode={setZoomedNode}
+          view={flamegraphWindow}
+          setView={setFlamegraphWindow}
           setTooltip={setTooltip}
         />
       ) : (

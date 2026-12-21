@@ -175,12 +175,12 @@ impl ProcessData for Processes {
         let mut ticks_per_second_option: Option<f64> = None;
 
         for raw_value in raw_values {
-            // If multiple data were added within the same second, only keep the last one.
+            // If multiple data were added within the same second, only keep the first one.
             // Since processes data is collected once again at the end of collection,
             // this could happen if the finish stage completed fast.
             if let Some(&(last_raw_value, _)) = kept_samples.last() {
                 if raw_value.time - last_raw_value.time == TimeEnum::TimeDiff(0) {
-                    kept_samples.pop();
+                    continue;
                 }
             }
 

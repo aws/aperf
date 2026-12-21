@@ -1,5 +1,5 @@
 use crate::computations::Statistics;
-use crate::profiling::{Profile, BUCKET_WIDTH_MS};
+use crate::profiling::Profiler;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use strum_macros::Display;
@@ -224,46 +224,10 @@ impl Graph {
 // ---------------------------------------- PROFILING DATA ------------------------------------------
 /// Data types falling into this format collect profiling data from one or more profiled
 /// targets (e.g. JVMs for java profiling, and system for perf profiling). Each target is
-/// represented by a [`Profiler`] holding metadata and a map of [`Profile`]s keyed by profiling
-/// type (e.g. "cpu", "wall", "allocation"). Each [`Profile`] carries:
-///     - Time bucketed sample data with total counts for the entire profile
-///     - Calling context tree used to analyze a selected time range
+/// represented by a [`Profiler`] holding metadata and all profiles it collected. Each
+/// profile is rendered in the frontend as a heatmap of flamegraphs.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ProfilingData {
     /// Map from profiler name to its profiler data
     pub profilers: HashMap<String, Profiler>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Profiler {
-    /// Start time of the profile in milliseconds since epoch
-    pub start_time_ms: i64,
-    /// Duration of each block in milliseconds
-    pub block_width_ms: u64,
-    /// Additional metadata (e.g., source, architecture, JVM version)
-    pub metadata: KeyValueData,
-    /// Profiling type (e.g., "cpu", "wall", "allocation") -> Profile
-    pub profiles: HashMap<String, Profile>,
-}
-
-impl Default for Profiler {
-    fn default() -> Self {
-        Profiler {
-            start_time_ms: 0,
-            block_width_ms: BUCKET_WIDTH_MS,
-            metadata: KeyValueData::default(),
-            profiles: HashMap::new(),
-        }
-    }
-}
-
-impl Profiler {
-    pub fn new(start_time_ms: i64) -> Self {
-        Profiler {
-            start_time_ms,
-            block_width_ms: BUCKET_WIDTH_MS,
-            metadata: KeyValueData::default(),
-            profiles: HashMap::new(),
-        }
-    }
 }

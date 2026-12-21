@@ -777,13 +777,13 @@ fn processes_raw_at_ms(offset_ms: i64, utime: u64, stime: u64) -> Data {
 }
 
 #[test]
-fn test_process_processes_duplicate_second_keeps_last() {
+fn test_process_processes_duplicate_second_keeps_first() {
     // The finish-stage extra collection can land within the same rounded second as the
-    // last interval sample; only the later snapshot must be kept.
+    // last interval sample; only the earlier snapshot must be kept.
     let raw_data = vec![
         processes_raw_at_ms(0, 100, 50),
         processes_raw_at_ms(1000, 200, 100),
-        // 1300ms rounds to the same second as the 1000ms sample: replaces it.
+        // 1300ms rounds to the same second as the 1000ms sample: dropped.
         processes_raw_at_ms(1300, 300, 150),
     ];
 
@@ -798,14 +798,14 @@ fn test_process_processes_duplicate_second_keeps_last() {
         let series = &number_threads_metric.series[0];
         // Two snapshots survive (0s and the deduped 1s), each contributing one point.
         let t0 = time_series_data.timestamps[0];
-        assert_eq!(time_series_data.timestamps, [t0, t0 + 1300]);
+        assert_eq!(time_series_data.timestamps, [t0, t0 + 1000]);
         assert_eq!(series.values.len(), 2);
 
-        // The kept snapshot is the LAST one (ticks 300+150): the user time rate is
-        // (300-100)/100 ticks-per-sec / 1.3s elapsed, not (200-100)/100 / 1s.
+        // The kept snapshot is the FIRST one (ticks 200+100): the user time rate is
+        // (200-100)/100 ticks-per-sec / 1s elapsed, not (300-100)/100 / 1.3s.
         let user_metric = &time_series_data.metrics[&ProcessMetric::UserSpaceTime.to_string()];
         let user_series = &user_metric.series[0];
-        assert_eq!(user_series.values, vec![0.0, 2.0 / 1.3]);
+        assert_eq!(user_series.values, vec![0.0, 1.0]);
     } else {
         panic!("Expected TimeSeries data");
     }

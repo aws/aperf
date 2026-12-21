@@ -1,127 +1,96 @@
-//! Profiling data format parsers, converters, and core profile structures.
-//!
-//! This module contains:
-//! - Core profile data structures ([`Profile`], [`CCTree`], [`ThreadState`], etc.)
-//! - [`jfr`] — JFR (Java Flight Recorder) binary format parser for async-profiler output.
-
+mod cct;
 #[cfg(feature = "hotline")]
 mod hotline;
 pub mod jfr;
 pub mod perf;
 pub mod symbols;
-
-pub const BUCKET_WIDTH_MS: u64 = 20;
+use crate::data::common::compression::{
+    base64_chunks, decode_base64_chunks, VarintReader, VarintStream,
+};
+use crate::data::common::data_formats::KeyValueData;
+use crate::data::TimeEnum;
+use crate::data_collection::InitParams;
+use anyhow::{anyhow, bail, ensure, Result};
+use cct::{Frames, NodeSamples};
+use log::error;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 
 /// How far past its start time a profile can extend, to avoid unbounded memory allocations.
 const MAX_PROFILE_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
 
-use crate::data::common::data_formats::Profiler;
-use anyhow::Result;
-use regex::Regex;
-use serde::{Deserialize, Serialize};
-use std::cell::OnceCell;
-use std::collections::HashMap;
-
-/// A single profiling type's data (e.g., cpu, wall, allocation).
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct Profile {
-    /// Time-ordered blocks of sample data, [thread_state_id -> node_id (index into context_tree) -> sample count]
-    pub blocks: Vec<HashMap<u8, HashMap<usize, u64>>>,
-    /// Block number time range where profile node aggregate counts are calculated
-    pub time_range: (usize, usize),
-    /// Tree nodes, index 0 is the root (index is node_id)
-    pub context_tree: Vec<CCTreeNode>,
-    /// Bidirectional map frame_id to Frame: each Frame stores its name and the node_ids that use it
-    pub frame_map: FrameMap,
-    /// Cache: thread_state_id -> total self_samples across all nodes (lazily computed in report time)
-    #[serde(skip)]
-    total_samples_per_thread_state: OnceCell<HashMap<u8, u64>>,
-}
-
-/// A node in the call tree. Each node represents a unique call path.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CCTreeNode {
-    /// Index of parent node in the nodes vec, None for root
-    pub parent: Option<usize>,
-    /// Frame ID, indexes into frame_map to get frame name
-    pub frame_id: usize,
-    /// Map thread_state_id -> sample count for this frame for time_range specified in CCTree
-    pub sample_stats: HashMap<u8, SampleStats>,
-    /// Map from child frame_id -> child node_id for fast tree insertion
-    pub children: HashMap<usize, usize>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SampleStats {
-    /// Number of samples in this frame, including children
-    pub total_samples: u64,
-    /// Number of samples in this frame, excluding children
-    pub self_samples: u64,
-}
-
-/// Frame id to name bidirectional mapping, with name→index lookup for insertion.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct FrameMap {
-    frame_id_to_frame: Vec<Frame>,
-    #[serde(skip)]
-    frame_name_to_frame_id: HashMap<String, usize>,
-}
-
-/// A frame: its name and all call tree nodes that have this frame.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Frame {
-    pub name: String,
-    pub node_ids: Vec<usize>,
-}
-
-impl FrameMap {
-    pub fn new() -> Self {
-        Self {
-            frame_id_to_frame: Vec::new(),
-            frame_name_to_frame_id: HashMap::new(),
+/// Dynamically decide block width in ms based on profile duration. The below map is
+/// (up to this #minutes, the block width in ms),
+/// with every width dividing a second or minute and max width at 2 second.
+const BLOCK_WIDTHS_MS: [(u64, u64); 10] = [
+    (15, 20),
+    (20, 50),
+    (25, 100),
+    (30, 200),
+    (59, 500),
+    (60, 1000),
+    (72, 1200),
+    (75, 1250),
+    (90, 1500),
+    (112, 1875),
+];
+fn block_width_ms(init_params: &InitParams) -> u64 {
+    let duration_ms = match (&init_params.collection_start, &init_params.collection_end) {
+        (Some(TimeEnum::DateTime(start)), Some(TimeEnum::DateTime(end))) => {
+            (*end - *start).num_milliseconds().max(0) as u64
         }
-    }
+        _ => init_params.period.saturating_mul(1000),
+    };
+    let minutes = duration_ms / 60_000;
+    BLOCK_WIDTHS_MS
+        .iter()
+        .find(|&&(max_minutes, _)| minutes <= max_minutes)
+        .map_or(2000, |&(_, width_ms)| width_ms)
+}
 
-    /// Get or insert a frame name, returning its frame_id.
-    pub fn get_or_insert(&mut self, name: &str) -> usize {
-        if let Some(&id) = self.frame_name_to_frame_id.get(name) {
-            return id;
-        }
-        let id = self.frame_id_to_frame.len();
-        self.frame_id_to_frame.push(Frame {
-            name: name.to_string(),
-            node_ids: Vec::new(),
-        });
-        self.frame_name_to_frame_id.insert(name.to_string(), id);
-        id
-    }
-
-    /// Get frame name by ID.
-    pub fn name(&self, id: usize) -> &str {
-        &self.frame_id_to_frame[id].name
-    }
-
-    /// Get node IDs for a given frame id.
-    pub fn node_ids(&self, id: usize) -> &[usize] {
-        &self.frame_id_to_frame[id].node_ids
-    }
-
-    /// Register a node_id under a frame.
-    pub fn add_node(&mut self, frame_id: usize, node_id: usize) {
-        self.frame_id_to_frame[frame_id].node_ids.push(node_id);
-    }
-
-    pub fn len(&self) -> usize {
-        self.frame_id_to_frame.len()
-    }
+/// Everything about a Profiler run - when it started running, the profiles it collected, metadata, etc.
+/// Also provides APIs to build and access its profiles.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Profiler {
+    /// Start time of the profiler in milliseconds since epoch
+    pub start_time_ms: i64,
+    /// Duration of each block in milliseconds
+    pub block_width_ms: u64,
+    /// Metadata (e.g., source, architecture, JVM version)
+    pub metadata: KeyValueData,
+    /// Profiles in storage form.
+    pub packed_profiles: HashMap<String, PackedProfile>,
+    /// Profiles in building form.
+    #[serde(skip)]
+    profile_builders: HashMap<String, ProfileBuilder>,
+    /// Profiles in accessible form.
+    #[serde(skip)]
+    profiles: HashMap<String, Profile>,
+    /// Time range [start, end] of the queries in milliseconds since epoch, or all blocks if None
+    #[serde(skip)]
+    time_range: Option<(i64, i64)>,
 }
 
 // Public functions for building Profiler
 impl Profiler {
-    /// Insert a stack sample into the appropriate profile and time block.
-    ///
-    /// Computes the block index from `sample_time_ms` relative to `self.start_time`
-    /// and `self.block_width`, then delegates to [`Profile::insert_stack`].
+    pub fn new(start_time_ms: i64, init_params: &InitParams) -> Self {
+        Self::new_with_block_width(start_time_ms, block_width_ms(init_params))
+    }
+
+    pub fn new_with_block_width(start_time_ms: i64, block_width_ms: u64) -> Self {
+        Profiler {
+            start_time_ms,
+            block_width_ms,
+            metadata: KeyValueData::default(),
+            packed_profiles: HashMap::new(),
+            profile_builders: HashMap::new(),
+            profiles: HashMap::new(),
+            time_range: None,
+        }
+    }
+
     pub fn insert_stack(
         &mut self,
         profile_type: &str,
@@ -130,23 +99,16 @@ impl Profiler {
         frames: &[String],
         count: u64,
     ) {
-        let profile = self
-            .profiles
-            .entry(profile_type.to_string())
-            .or_insert_with(|| Profile::new());
-        profile.insert_stack(
-            sample_time_ms,
-            self.start_time_ms,
-            self.block_width_ms,
+        self.insert_stack_batch(
+            profile_type,
             thread_state,
             frames,
-            count,
+            &[(sample_time_ms, count)],
         );
     }
 
-    /// Insert one stack whose samples are split into `(sample_time_ms, count)` splits over
-    /// several time blocks, such as a wall-clock batch spread over its time span. See
-    /// [`Profile::insert_stack_batch`].
+    /// Insert one stack whose samples are split into (sample_time_ms, count) splits over
+    /// several time blocks.
     pub fn insert_stack_batch(
         &mut self,
         profile_type: &str,
@@ -154,91 +116,223 @@ impl Profiler {
         frames: &[String],
         splits: &[(i64, u64)],
     ) {
-        let profile = self
-            .profiles
-            .entry(profile_type.to_string())
-            .or_insert_with(Profile::new);
-        profile.insert_stack_batch(
-            self.start_time_ms,
-            self.block_width_ms,
-            thread_state,
-            frames,
-            splits,
-        );
+        // Turn each (sample_time_ms, count) to (block_idx, count).
+        let first_block_ms = self.first_block_start_ms();
+        let block_width_ms = self.block_width_ms;
+        let block_splits = splits.iter().filter_map(|&(sample_time_ms, count)| {
+            let offset_ms = sample_time_ms.saturating_sub(first_block_ms).max(0) as u64;
+            // This usually means the timestamps are off, so drop it to avoid unbounded memory alloc.
+            (offset_ms <= MAX_PROFILE_DURATION_MS)
+                .then_some(((offset_ms / block_width_ms) as usize, count))
+        });
+
+        // Look up before inserting, so that the profile type is not copied for every sample
+        let builder = match self.profile_builders.get_mut(profile_type) {
+            Some(builder) => builder,
+            None => self
+                .profile_builders
+                .entry(profile_type.to_string())
+                .or_default(),
+        };
+        builder.insert_stack_batch(thread_state, frames, block_splits);
     }
 
+    /// Builds the profiles of the inserted stacks, and packs them into `packed_profiles`.
+    pub fn finish_build(&mut self) {
+        for (profile_type, builder) in self.profile_builders.drain() {
+            self.packed_profiles
+                .insert(profile_type, PackedProfile::from(builder.build()));
+        }
+    }
+
+    pub fn add_empty_profile(&mut self, profile_type: &str) {
+        self.packed_profiles
+            .entry(profile_type.to_string())
+            .or_insert_with(|| PackedProfile::from(Profile::empty()));
+    }
+}
+
+// Public functions for querying Profiler
+impl Profiler {
     /// Get sample count for a stack pattern in a specific profile type.
     /// Returns 0 if the profile type doesn't exist.
     pub fn get_samples(
-        &self,
+        &mut self,
         profile_type: &str,
         pattern: &[&str],
         frame_type: Option<FrameType>,
         thread_states: &[ThreadState],
         total_samples: bool,
     ) -> u64 {
-        self.profiles.get(profile_type).map_or(0, |p| {
-            p.get_samples(pattern, frame_type, thread_states, total_samples)
+        self.get_profile(profile_type).map_or(0, |profile| {
+            profile.get_samples(pattern, frame_type, thread_states, total_samples)
         })
     }
 
     /// Get total samples across all nodes for a specific profile type.
     /// Returns 0 if the profile type doesn't exist.
-    pub fn get_total_samples(&self, profile_type: &str, thread_states: &[ThreadState]) -> u64 {
-        self.profiles
-            .get(profile_type)
-            .map_or(0, |p| p.get_total_samples(thread_states))
+    pub fn get_total_samples(&mut self, profile_type: &str, thread_states: &[ThreadState]) -> u64 {
+        self.get_profile(profile_type)
+            .map_or(0, |profile| profile.get_total_samples(thread_states))
     }
 
-    /// Generate the collapsed format of the current context tree, which has the aggregated sample
-    /// counts for Profile.time_range.
-    pub fn generate_collapsed(&self, profile_type: &str, thread_states: &[ThreadState]) -> String {
-        match self.profiles.get(profile_type) {
-            Some(profile) => profile.generate_collapsed(thread_states),
-            None => String::new(),
+    /// Apply a time range to all profiles, which cover a range of blocks from which the number of
+    /// samples is computed.
+    pub fn set_time_range(&mut self, start_time_ms: i64, end_time_ms: i64) {
+        if self.time_range == Some((start_time_ms, end_time_ms)) {
+            return;
+        }
+        self.time_range = Some((start_time_ms, end_time_ms));
+        if let Some(block_idx_range) = self.block_idx_range() {
+            for profile in self.profiles.values_mut() {
+                profile.set_block_idx_range(block_idx_range);
+            }
         }
     }
 
-    /// Update context_tree sample_counts to contain the aggregate of samples between the specified
-    /// start and end times.
-    pub fn set_time_range(
-        &mut self,
-        relative_start_time_ms: u64,
-        relative_end_time_ms: u64,
-    ) -> Result<()> {
-        let start_idx = (relative_start_time_ms / self.block_width_ms) as usize;
-        let end_idx = (relative_end_time_ms / self.block_width_ms) as usize;
+    /// Start time of the first block aligned to whole multiples of the width,
+    /// so that the profiles in the Profiler share block boundaries.
+    fn first_block_start_ms(&self) -> i64 {
+        self.start_time_ms - self.start_time_ms % self.block_width_ms as i64
+    }
 
-        for (_profile_type, profile) in self.profiles.iter_mut() {
-            profile.set_time_range(start_idx, end_idx)?;
+    /// The range of blocks [start, end) that overlap current time range.
+    fn block_idx_range(&self) -> Option<(usize, usize)> {
+        let (start_time_ms, end_time_ms) = self.time_range?;
+        let first_block_ms = self.first_block_start_ms();
+        let offset_ms = |time_ms: i64| time_ms.saturating_sub(first_block_ms).max(0) as u64;
+        let start_idx = (offset_ms(start_time_ms) / self.block_width_ms) as usize;
+        let end_idx = if end_time_ms >= start_time_ms && end_time_ms >= first_block_ms {
+            (offset_ms(end_time_ms) / self.block_width_ms) as usize + 1
+        } else {
+            start_idx
+        };
+        Some((start_idx, end_idx))
+    }
+
+    /// Get the corresponding profile. Unpacked upon first access.
+    fn get_profile(&mut self, profile_type: &str) -> Option<&Profile> {
+        if !self.profiles.contains_key(profile_type) {
+            let packed_profile = self.packed_profiles.get(profile_type)?;
+            let mut profile = packed_profile.unpack().unwrap_or_else(|e| {
+                error!("Failed to unpack the {profile_type} profile: {e}");
+                Profile::empty()
+            });
+            if let Some(block_idx_range) = self.block_idx_range() {
+                profile.set_block_idx_range(block_idx_range);
+            }
+            self.profiles.insert(profile_type.to_string(), profile);
         }
-        Ok(())
+        self.profiles.get(profile_type)
     }
 }
 
-impl Profile {
+/// Frame name of the root of every call tree.
+const ROOT_FRAME: &str = "[root]";
+
+/// The building form of a profile, which allows easy updates of the call tree and blocks.
+/// Use seeded foldhash for hashmaps for better hashing performance.
+#[derive(Debug, Clone)]
+pub struct ProfileBuilder {
+    /// Frame name -> frame id
+    frame_ids: foldhash::HashMap<String, u32>,
+    /// Parent of every node, index 0 is the root
+    node_parents: Vec<u32>,
+    /// Frame id of every node
+    node_frame_ids: Vec<u32>,
+    /// (parent node id, frame id) -> child node id, for fast tree insertion
+    children: foldhash::HashMap<(u32, u32), u32>,
+    /// Time-ordered blocks of #sample for leaves, (thread state, leaf node id) -> sample count
+    blocks: Vec<foldhash::HashMap<(ThreadState, u32), u64>>,
+}
+
+impl Default for ProfileBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProfileBuilder {
     pub fn new() -> Self {
-        let mut frame_map = FrameMap::new();
-        frame_map.get_or_insert("[root]");
         Self {
+            frame_ids: foldhash::HashMap::from_iter([(ROOT_FRAME.to_string(), 0)]),
+            node_parents: vec![0],
+            node_frame_ids: vec![0],
+            children: foldhash::HashMap::default(),
             blocks: Vec::new(),
-            time_range: (0, 0),
-            context_tree: vec![CCTreeNode {
-                parent: None,
-                frame_id: 0,
-                sample_stats: HashMap::new(),
-                children: HashMap::new(),
-            }],
-            frame_map,
-            total_samples_per_thread_state: OnceCell::new(),
         }
+    }
+
+    /// Insert one stack with samples split into different blocks.
+    pub fn insert_stack_batch(
+        &mut self,
+        thread_state: ThreadState,
+        frames: &[String],
+        block_splits: impl IntoIterator<Item = (usize, u64)>,
+    ) {
+        let mut block_splits = block_splits.into_iter().peekable();
+        if block_splits.peek().is_none() {
+            return;
+        }
+
+        let mut node_id = 0u32;
+        for frame_name in frames {
+            // Look up before inserting, so that only a new frame name is copied
+            let frame_id = match self.frame_ids.get(frame_name) {
+                Some(&frame_id) => frame_id,
+                None => {
+                    let frame_id = self.frame_ids.len() as u32;
+                    self.frame_ids.insert(frame_name.clone(), frame_id);
+                    frame_id
+                }
+            };
+            node_id = match self.children.entry((node_id, frame_id)) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let new_node_id = self.node_parents.len() as u32;
+                    self.node_parents.push(node_id);
+                    self.node_frame_ids.push(frame_id);
+                    *entry.insert(new_node_id)
+                }
+            };
+        }
+
+        for (block_idx, count) in block_splits {
+            if self.blocks.len() <= block_idx {
+                self.blocks
+                    .resize_with(block_idx + 1, foldhash::HashMap::default);
+            }
+            *self.blocks[block_idx]
+                .entry((thread_state, node_id))
+                .or_default() += count;
+        }
+    }
+
+    pub fn build(self) -> Profile {
+        Profile::from_builder(self)
+    }
+}
+
+/// The accessible form of a profile. All CC Tree nodes are in DEPTH-FIRST ORDER. This allows
+/// more compact storage to reduce max RSS while keeping efficient node pattern matching.
+#[derive(Debug, Clone)]
+pub struct Profile {
+    /// End of every node's subtree: the subtree of node v is the nodes [v, node_subtree_ends[v])
+    node_subtree_ends: Vec<u32>,
+    frames: Frames,
+    node_samples: NodeSamples,
+}
+
+impl Profile {
+    /// A profile without samples
+    fn empty() -> Self {
+        ProfileBuilder::new().build()
     }
 
     /// Returns sum of sample counts for call graph nodes matching a stack pattern.
     /// Pattern frames must appear in order walking from root to leaf (i.e., parent→child order).
     /// Example: pattern ["A", "C"] matches nodes named "C" that have an ancestor named "A".
     ///
-    /// Uses recursive DFS with regex index tracking:
     /// - total_samples: stops at the shallowest full match (total_samples includes descendants).
     /// - self_samples: continues to all nodes matching the last regex at any depth.
     fn get_samples(
@@ -248,7 +342,7 @@ impl Profile {
         thread_states: &[ThreadState],
         total_samples: bool,
     ) -> u64 {
-        if pattern.is_empty() || self.context_tree.is_empty() {
+        if pattern.is_empty() {
             return 0;
         }
 
@@ -267,299 +361,389 @@ impl Profile {
             })
             .collect();
 
-        let thread_state_ids = self.resolve_thread_states(thread_states);
-        self.dfs_sum_samples(0, 0, &regexes, &thread_state_ids, total_samples)
-    }
-
-    /// DFS with regex index tracking. On full pattern match:
-    /// - total_samples=true: sum total_samples, stop (already includes descendants).
-    /// - total_samples=false: sum self_samples, keep descending for deeper last-regex matches.
-    fn dfs_sum_samples(
-        &self,
-        node_id: usize,
-        regex_idx: usize,
-        regexes: &[Regex],
-        thread_state_ids: &[u8],
-        total_samples: bool,
-    ) -> u64 {
-        let mut result: u64 = 0;
-        for (&child_frame_id, &child_node_id) in &self.context_tree[node_id].children {
-            // Increment regex index if current frame matches
-            let next_idx = if regexes[regex_idx].is_match(self.frame_map.name(child_frame_id)) {
-                regex_idx + 1
-            } else {
-                regex_idx
-            };
-
-            if next_idx == regexes.len() {
-                let node = &self.context_tree[child_node_id];
-                result += thread_state_ids
-                    .iter()
-                    .filter_map(|ts| {
-                        node.sample_stats.get(ts).map(|s| {
-                            if total_samples {
-                                s.total_samples
-                            } else {
-                                s.self_samples
-                            }
-                        })
-                    })
-                    .sum::<u64>();
-                if !total_samples {
-                    result += self.dfs_sum_samples(
-                        child_node_id,
-                        regex_idx,
-                        regexes,
-                        thread_state_ids,
-                        false,
-                    );
-                }
-            } else {
-                result += self.dfs_sum_samples(
-                    child_node_id,
-                    next_idx,
-                    regexes,
-                    thread_state_ids,
-                    total_samples,
-                );
+        let (first_regex, next_regexes) = regexes.split_first().unwrap();
+        let mut matched_nodes = self.frames.matched_nodes(first_regex);
+        for regex in next_regexes {
+            matched_nodes.move_into_subtrees(&self.node_subtree_ends);
+            if matched_nodes.is_empty() {
+                return 0;
             }
+            matched_nodes &= &self.frames.matched_nodes(regex);
         }
-        result
+
+        if total_samples {
+            self.node_samples.get_nodes_total_samples(
+                thread_states,
+                &matched_nodes,
+                &self.node_subtree_ends,
+            )
+        } else {
+            self.node_samples
+                .get_nodes_self_samples(thread_states, &matched_nodes)
+        }
     }
 
     /// Get total samples across all nodes for specified thread states.
     /// If thread_states is empty, sums all thread states.
     fn get_total_samples(&self, thread_states: &[ThreadState]) -> u64 {
-        let map = self.total_samples_per_thread_state.get_or_init(|| {
-            let mut m = HashMap::new();
-            for node in &self.context_tree {
-                for (&thread_state_id, stats) in &node.sample_stats {
-                    *m.entry(thread_state_id).or_default() += stats.self_samples;
-                }
-            }
-            m
-        });
-        let thread_state_ids = self.resolve_thread_states(thread_states);
-        thread_state_ids
-            .iter()
-            .filter_map(|thread_state_id| map.get(thread_state_id))
-            .sum()
+        self.node_samples.get_total_samples(thread_states)
     }
 
-    /// This function calculates the appropriate bucket index and inserts a stack frame with count
-    /// into Profile.
-    pub fn insert_stack(
-        &mut self,
-        sample_time_ms: i64,
-        start_time_ms: i64,
-        bucket_width_ms: u64,
-        thread_state: ThreadState,
-        frames: &[String],
-        count: u64,
-    ) {
-        self.insert_stack_batch(
-            start_time_ms,
-            bucket_width_ms,
-            thread_state,
-            frames,
-            &[(sample_time_ms, count)],
-        );
+    /// Sets the block idx range [start, end) where the sample counts of the nodes are computed.
+    pub fn set_block_idx_range(&mut self, block_idx_range: (usize, usize)) {
+        self.node_samples.set_block_idx_range(block_idx_range);
     }
+}
 
-    /// Inserts one stack whose samples are split into `(sample_time_ms, count)` splits. The call
-    /// path is walked once for the whole batch, then each run only adds its count to its time
-    /// block, so a batch spread over many blocks costs one tree walk instead of one per block.
-    pub fn insert_stack_batch(
-        &mut self,
-        start_time_ms: i64,
-        bucket_width_ms: u64,
-        thread_state: ThreadState,
-        frames: &[String],
-        splits: &[(i64, u64)],
-    ) {
-        // Align blocks by width
-        let start_block_ms = start_time_ms - (start_time_ms % (bucket_width_ms as i64));
-        let block_splits = splits.iter().filter_map(|&(sample_time_ms, samples)| {
-            let offset_ms = sample_time_ms.saturating_sub(start_block_ms).max(0) as u64;
-            // This usually means the timestamps are off, so drop it to avoid unbounded memory alloc.
-            (offset_ms <= MAX_PROFILE_DURATION_MS)
-                .then_some(((offset_ms / bucket_width_ms) as usize, samples))
-        });
-        if block_splits.clone().next().is_none() {
-            return;
+// Conversions between different forms of Profile
+impl Profile {
+    /// Complete the build of a builder and renumber the node ids in depth-first order.
+    fn from_builder(profile_builder: ProfileBuilder) -> Self {
+        // Only needed during insertion
+        drop(profile_builder.children);
+
+        let mut frame_names = vec![String::new(); profile_builder.frame_ids.len()];
+        for (frame_name, frame_id) in profile_builder.frame_ids {
+            frame_names[frame_id as usize] = frame_name;
         }
-        let thread_state_id = thread_state.id();
-        let count: u64 = block_splits.clone().map(|(_, samples)| samples).sum();
 
-        // Iterate through tree layers by frame
-        let mut curr_node_id = 0usize;
+        let num_nodes = profile_builder.node_parents.len();
 
-        for frame_name in frames {
-            let frame_id = self.frame_map.get_or_insert(frame_name);
+        // Sort the node ids in depth-first order:
+        // Number of nodes in every subtree
+        let mut subtree_sizes = vec![1u32; num_nodes];
+        for node_id in (1..num_nodes).rev() {
+            subtree_sizes[profile_builder.node_parents[node_id] as usize] += subtree_sizes[node_id];
+        }
+        // The new id of the next child of every node
+        let mut next_child_ids = vec![1u32; num_nodes];
+        let mut new_node_ids = vec![0u32; num_nodes];
+        for node_id in 1..num_nodes {
+            let parent = profile_builder.node_parents[node_id] as usize;
+            let new_node_id = next_child_ids[parent];
+            new_node_ids[node_id] = new_node_id;
+            next_child_ids[parent] += subtree_sizes[node_id];
+            next_child_ids[node_id] = new_node_id + 1;
+        }
 
-            curr_node_id = if let Some(&child_node_id) =
-                self.context_tree[curr_node_id].children.get(&frame_id)
-            {
-                child_node_id
-            } else {
-                // New call context found: insert new node, and update parent node and frames map
-                let new_node_id = self.context_tree.len();
-                self.context_tree.push(CCTreeNode {
-                    parent: Some(curr_node_id),
-                    frame_id,
-                    sample_stats: HashMap::new(),
-                    children: HashMap::new(),
-                });
-                self.context_tree[curr_node_id]
-                    .children
-                    .insert(frame_id, new_node_id);
-                self.frame_map.add_node(frame_id, new_node_id);
-                new_node_id
-            };
+        let mut dfs_node_frame_ids = vec![0u32; num_nodes];
+        let mut dfs_node_subtree_ends = vec![0u32; num_nodes];
+        for node_id in 0..num_nodes {
+            let new_node_id = new_node_ids[node_id];
+            dfs_node_frame_ids[new_node_id as usize] = profile_builder.node_frame_ids[node_id];
+            dfs_node_subtree_ends[new_node_id as usize] = new_node_id + subtree_sizes[node_id];
+        }
 
-            // Update sample stats total_samples for non-leaf nodes
-            self.context_tree[curr_node_id]
-                .sample_stats
-                .entry(thread_state_id)
-                .or_insert(SampleStats {
-                    total_samples: 0,
-                    self_samples: 0,
+        let num_blocks = profile_builder.blocks.len();
+        let profile_blocks = ProfileBlocks::from_profile_builder_blocks(
+            profile_builder.blocks.into_iter().map(|block| {
+                block.into_iter().map(|((thread_state, node_id), count)| {
+                    (thread_state, new_node_ids[node_id as usize], count)
                 })
-                .total_samples += count;
-        }
+            }),
+        );
 
-        // For the leaf node of stack, update self samples
-        self.context_tree[curr_node_id]
-            .sample_stats
-            .entry(thread_state_id)
-            .or_insert(SampleStats {
-                total_samples: 0,
-                self_samples: 0,
-            })
-            .self_samples += count;
-
-        for (block_idx, samples) in block_splits {
-            // Extend blocks vec if necessary
-            while self.blocks.len() <= block_idx {
-                self.blocks.push(HashMap::new());
-            }
-
-            // Update aggregate count in blocks vec
-            *self.blocks[block_idx]
-                .entry(thread_state_id)
-                .or_default()
-                .entry(curr_node_id)
-                .or_default() += samples;
+        Profile {
+            frames: Frames::new(frame_names, dfs_node_frame_ids),
+            node_subtree_ends: dfs_node_subtree_ends,
+            node_samples: NodeSamples::new(num_nodes, num_blocks, profile_blocks),
         }
     }
 
-    fn resolve_thread_states(&self, thread_states: &[ThreadState]) -> Vec<u8> {
-        if thread_states.is_empty() {
-            ThreadState::ALL
-                .iter()
-                .map(|thread_state| thread_state.id())
-                .collect()
-        } else {
-            thread_states
-                .iter()
-                .map(|thread_state| thread_state.id())
-                .collect()
+    fn into_packed(self) -> PackedProfile {
+        let num_blocks = self.node_samples.num_blocks();
+        let blocks = self.node_samples.into_blocks();
+        let thread_states = blocks
+            .keys()
+            .map(|thread_state| thread_state.id())
+            .collect();
+        let blocks_sizes = blocks
+            .values()
+            .map(|state_blocks| state_blocks.leaf_nodes.len())
+            .collect();
+        let frame_names = self.frames.frame_names();
+        let mut stream = VarintStream::new();
+        stream.write(frame_names.iter().map(|frame| frame.len() as u64));
+        for frame in frame_names {
+            stream.write_bytes(frame.as_bytes());
+        }
+        stream.write(self.frames.node_frame_ids().iter().copied());
+        stream.write(Self::node_subtree_ends_to_depths(self.node_subtree_ends));
+        for state_blocks in blocks.into_values() {
+            state_blocks.delta_encode_into_varint_stream(&mut stream);
+        }
+
+        PackedProfile {
+            num_frames: frame_names.len(),
+            num_nodes: self.frames.node_frame_ids().len(),
+            num_blocks,
+            thread_states,
+            blocks_sizes,
+            data: base64_chunks(&stream.finish()),
         }
     }
 
-    /// DFS through call tree, print current path if node self samples is > 0.
-    /// collapsed format consists lines of call stack and sample count:
+    fn from_packed(packed_profile: &PackedProfile) -> Result<Self> {
+        let num_nodes = packed_profile.num_nodes;
+        ensure!(num_nodes > 0, "the profile contains no data");
+
+        let zlib_stream = decode_base64_chunks(&packed_profile.data)?;
+        let mut stream = VarintReader::new(&zlib_stream);
+
+        let frame_lengths: Vec<usize> = stream.read(packed_profile.num_frames)?;
+        let frame_names = frame_lengths
+            .into_iter()
+            .map(|length| stream.read_string(length))
+            .collect::<Result<Vec<String>, _>>()?;
+
+        let node_frame_ids: Vec<u32> = stream.read(num_nodes)?;
+        if let Some(frame_id) = node_frame_ids
+            .iter()
+            .find(|&&frame_id| frame_id as usize >= frame_names.len())
+        {
+            bail!("frame id {frame_id} out of range");
+        }
+
+        let node_subtree_ends = Self::node_depths_to_subtree_ends(stream.read(num_nodes)?)?;
+
+        ensure!(
+            packed_profile.thread_states.len() == packed_profile.blocks_sizes.len(),
+            "{} thread states but {} blocks sizes",
+            packed_profile.thread_states.len(),
+            packed_profile.blocks_sizes.len()
+        );
+        let mut blocks = BTreeMap::new();
+
+        for (&thread_state_id, &blocks_size) in packed_profile
+            .thread_states
+            .iter()
+            .zip(&packed_profile.blocks_sizes)
+        {
+            let thread_state = ThreadState::from_id(thread_state_id)
+                .ok_or_else(|| anyhow!("unknown thread state {thread_state_id}"))?;
+
+            let block_offset_deltas: Vec<usize> = stream.read(packed_profile.num_blocks)?;
+            let leaf_node_deltas: Vec<u32> = stream.read(blocks_size)?;
+            let num_samples: Vec<u64> = stream.read(blocks_size)?;
+
+            let cur_thread_state_blocks = ProfileBlocks::from_delta_decoded(
+                block_offset_deltas,
+                leaf_node_deltas,
+                num_samples,
+                num_nodes,
+            )
+            .map_err(|error| anyhow!("{error} in the blocks of thread state {thread_state_id}"))?;
+
+            ensure!(
+                blocks
+                    .insert(thread_state, cur_thread_state_blocks)
+                    .is_none(),
+                "thread state {thread_state_id} appears more than once"
+            );
+        }
+
+        Ok(Profile {
+            frames: Frames::new(frame_names, node_frame_ids),
+            node_subtree_ends,
+            node_samples: NodeSamples::new(num_nodes, packed_profile.num_blocks, blocks),
+        })
+    }
+
+    /// Convert an array of a node's subtree end to a node's depth. A subtree end is up to
+    /// O(# distinct call paths), while a depth is up to O(length of deepest stack), which is
+    /// significantly smaller and benefits varint during storage.
     ///
-    /// frame1;frame2;frame3 10
-    /// frame1;frame4 20
-    pub fn generate_collapsed(&self, thread_states: &[ThreadState]) -> String {
-        let thread_state_ids = self.resolve_thread_states(thread_states);
-        let mut result = String::new();
-        let mut path: Vec<usize> = Vec::new();
-        self.dfs_collapsed(0, &thread_state_ids, &mut path, &mut result);
-        result
+    /// Requirements:
+    /// - The root has depth 0, and its subtree ends at the number of nodes.
+    /// - the node ids are in depth-first order. This way, the subtree of a node is the nodes
+    ///   [node, subtree end), and it ends at the next node that is not deeper than the node.
+    fn node_subtree_ends_to_depths(node_subtree_ends: Vec<u32>) -> Vec<u32> {
+        let mut node_depths = node_subtree_ends;
+        // Subtree ends of the ancestors of the current node
+        let mut ancestor_subtree_ends: Vec<u32> = Vec::new();
+        for (node_id, node_depth) in node_depths.iter_mut().enumerate() {
+            while ancestor_subtree_ends
+                .last()
+                .is_some_and(|&subtree_end| subtree_end as usize <= node_id)
+            {
+                ancestor_subtree_ends.pop();
+            }
+            let subtree_end = *node_depth;
+            *node_depth = ancestor_subtree_ends.len() as u32;
+            ancestor_subtree_ends.push(subtree_end);
+        }
+        node_depths
     }
 
-    fn dfs_collapsed(
-        &self,
-        node_id: usize,
-        thread_state_ids: &[u8],
-        path: &mut Vec<usize>,
-        result: &mut String,
-    ) {
-        let node = &self.context_tree[node_id];
+    /// Convert an array of a node's depth to a node's subtree end. See above.
+    fn node_depths_to_subtree_ends(node_depths: Vec<u32>) -> Result<Vec<u32>> {
+        let num_nodes = node_depths.len() as u32;
+        let mut node_subtree_ends = node_depths;
+        let mut last_node_at_depth: Vec<u32> = Vec::new();
+        for node_id in 0..node_subtree_ends.len() {
+            let depth = node_subtree_ends[node_id] as usize;
 
-        // Emit line if this node has self_samples for any requested thread state
-        if !path.is_empty() {
-            let self_samples: u64 = thread_state_ids
-                .iter()
-                .filter_map(|ts| node.sample_stats.get(ts).map(|s| s.self_samples))
-                .sum();
-            if self_samples > 0 {
-                let stack: String = path
-                    .iter()
-                    .map(|&nid| self.frame_map.name(self.context_tree[nid].frame_id))
-                    .collect::<Vec<_>>()
-                    .join(";");
-                result.push_str(&format!("{} {}\n", stack, self_samples));
+            let is_valid_depth = if node_id == 0 {
+                depth == 0
+            } else {
+                depth >= 1 && depth <= last_node_at_depth.len()
+            };
+            ensure!(is_valid_depth, "invalid depth {depth} of node {node_id}");
+
+            for last_node in last_node_at_depth.drain(depth..) {
+                node_subtree_ends[last_node as usize] = node_id as u32;
+            }
+            last_node_at_depth.push(node_id as u32);
+        }
+        for last_node in last_node_at_depth {
+            node_subtree_ends[last_node as usize] = num_nodes;
+        }
+
+        Ok(node_subtree_ends)
+    }
+}
+
+/// It is the only source of truth for number of samples in each time block for a thread state,
+/// stored using the CSR layout.
+///
+/// An i within [block_offsets[b], block_offsets[b + 1]) means leaf_nodes[i] has num_samples[i] in
+/// time block b. Node ids within each block are sorted to allow unsigned delta encoding.
+#[derive(Debug, Clone, PartialEq)]
+struct ProfileBlocks {
+    block_offsets: Vec<usize>,
+    leaf_nodes: Vec<u32>,
+    num_samples: Vec<u64>,
+}
+
+impl ProfileBlocks {
+    /// Build from the blocks in ProfileBuilder, which has the format of:
+    /// an iterator of blocks, where each block is an iterator of (thread state, node id, the node's #samples).
+    fn from_profile_builder_blocks(
+        builder_blocks: impl Iterator<Item = impl Iterator<Item = (ThreadState, u32, u64)>>,
+    ) -> BTreeMap<ThreadState, Self> {
+        let mut profile_blocks: BTreeMap<ThreadState, ProfileBlocks> = BTreeMap::new();
+
+        // Define the vec once and refill it for every block to reuse allocations.
+        let mut cur_block_samples: Vec<(ThreadState, u32, u64)> = Vec::new();
+        for (block_idx, builder_block) in builder_blocks.enumerate() {
+            cur_block_samples.clear();
+            cur_block_samples.extend(builder_block);
+            cur_block_samples.sort_unstable();
+
+            for &(thread_state, node_id, count) in &cur_block_samples {
+                let thread_state_profile_blocks = profile_blocks
+                    .entry(thread_state)
+                    .or_insert_with(|| ProfileBlocks {
+                        block_offsets: vec![0; block_idx + 1],
+                        leaf_nodes: Vec::new(),
+                        num_samples: Vec::new(),
+                    });
+                thread_state_profile_blocks.leaf_nodes.push(node_id);
+                thread_state_profile_blocks.num_samples.push(count);
+            }
+
+            for state_blocks in profile_blocks.values_mut() {
+                state_blocks
+                    .block_offsets
+                    .push(state_blocks.leaf_nodes.len());
             }
         }
 
-        for (&_frame_id, &child_node_id) in &node.children {
-            path.push(child_node_id);
-            self.dfs_collapsed(child_node_id, thread_state_ids, path, result);
-            path.pop();
-        }
+        profile_blocks
     }
 
-    /// Iterates through the corresponding time blocks in Profile.blocks and
-    /// accumulates the sample counts in nodes. Counts are accumulated to a nodes self_samples
-    /// and every of its ancestors total samples. Then Profile.time_range is updated.
-    pub fn set_time_range(&mut self, start_idx: usize, end_idx: usize) -> Result<()> {
-        // Clear existing sample stats
-        for node in &mut self.context_tree {
-            node.sample_stats.clear();
-        }
+    /// Perform delta encoding for block offsets and leaf node ids:
+    /// Turning [a, b, c, d, ...] to [a, b-a, c-b, d-c, ...]
+    /// This gives smaller values that benefit varint and lower variance that benefits compression.
+    /// All data are written into a varint stream after encoding.
+    fn delta_encode_into_varint_stream(self, varint_stream: &mut VarintStream) {
+        let mut leaf_nodes_delta = self.leaf_nodes;
+        let mut block_offset_deltas: Vec<u32> = Vec::new();
 
-        // Reset cached totals
-        self.total_samples_per_thread_state = OnceCell::new();
-
-        let end = end_idx.min(self.blocks.len());
-        for block_idx in start_idx..end {
-            for (&thread_state_id, node_map) in &self.blocks[block_idx] {
-                for (&node_id, &count) in node_map {
-                    // Add self_samples to the leaf node
-                    self.context_tree[node_id]
-                        .sample_stats
-                        .entry(thread_state_id)
-                        .or_insert(SampleStats {
-                            total_samples: 0,
-                            self_samples: 0,
-                        })
-                        .self_samples += count;
-
-                    // Walk up ancestors adding total_samples
-                    let mut cur = node_id;
-                    loop {
-                        self.context_tree[cur]
-                            .sample_stats
-                            .entry(thread_state_id)
-                            .or_insert(SampleStats {
-                                total_samples: 0,
-                                self_samples: 0,
-                            })
-                            .total_samples += count;
-                        match self.context_tree[cur].parent {
-                            Some(parent) => cur = parent,
-                            None => break,
-                        }
-                    }
-                }
+        for block in self.block_offsets.windows(2) {
+            block_offset_deltas.push((block[1] - block[0]) as u32);
+            let mut prev_node_id = 0;
+            for leaf_node_delta in &mut leaf_nodes_delta[block[0]..block[1]] {
+                let cur_node_id = *leaf_node_delta;
+                *leaf_node_delta = cur_node_id - prev_node_id;
+                prev_node_id = cur_node_id;
             }
         }
 
-        self.time_range = (start_idx, end_idx);
-        Ok(())
+        varint_stream.write(block_offset_deltas);
+        varint_stream.write(leaf_nodes_delta);
+        varint_stream.write(self.num_samples);
+    }
+
+    /// Rebuild from delta-encoded arrays.
+    fn from_delta_decoded(
+        block_offset_deltas: Vec<usize>,
+        leaf_nodes_deltas: Vec<u32>,
+        num_samples: Vec<u64>,
+        num_nodes: usize,
+    ) -> Result<Self> {
+        let mut block_offsets = Vec::with_capacity(block_offset_deltas.len() + 1);
+        block_offsets.push(0);
+        let mut cur_block_offset: usize = 0;
+        for block_offset_delta in block_offset_deltas {
+            cur_block_offset = cur_block_offset.saturating_add(block_offset_delta);
+            block_offsets.push(cur_block_offset);
+        }
+
+        ensure!(
+            cur_block_offset == leaf_nodes_deltas.len(),
+            "invalid block offset deltas"
+        );
+
+        let mut leaf_nodes = Vec::with_capacity(leaf_nodes_deltas.len());
+        for block in block_offsets.windows(2) {
+            let mut leaf_node_id: u32 = 0;
+            for leaf_nodes_delta in &leaf_nodes_deltas[block[0]..block[1]] {
+                leaf_node_id = leaf_node_id.saturating_add(*leaf_nodes_delta);
+                ensure!(
+                    (leaf_node_id as usize) < num_nodes,
+                    "node id {leaf_node_id} is not less than number of nodes {num_nodes}"
+                );
+                leaf_nodes.push(leaf_node_id);
+            }
+        }
+
+        Ok(ProfileBlocks {
+            block_offsets,
+            leaf_nodes,
+            num_samples,
+        })
+    }
+}
+
+/// The storage format of Profile with reduced size. The core is the data field, which is the base64
+/// chunks of a zlib stream of LEB128 varints in the below format:
+///
+/// |__ frame lengths __|____ frame names ____|__ node_frame_ids __|__ node_depths __|__ blocks ...
+/// |---- num_frames ---|- each frame length -|----- num_nodes ----|--- num_nodes ---|
+///
+/// A blocks for thread_states[i] has the below format:
+/// |__ block_offset_deltas __|__ leaf_node_deltas __|____ num_samples ____|
+/// |------- num_blocks ------|--- blocks_sizes[i] --|-- blocks_sizes[i] --|
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackedProfile {
+    num_frames: usize,
+    num_nodes: usize,
+    num_blocks: usize,
+    thread_states: Vec<u8>,
+    blocks_sizes: Vec<usize>,
+    data: Vec<String>,
+}
+
+impl From<Profile> for PackedProfile {
+    fn from(profile: Profile) -> Self {
+        profile.into_packed()
+    }
+}
+
+impl PackedProfile {
+    pub fn unpack(&self) -> Result<Profile> {
+        Profile::from_packed(self)
     }
 }
 
@@ -621,7 +805,7 @@ impl FrameType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum ThreadState {
     None = 0,
@@ -637,7 +821,7 @@ impl ThreadState {
         ThreadState::AsyncDefault,
     ];
 
-    pub fn from_str(name: &str) -> Self {
+    pub fn from_jfr_name(name: &str) -> Self {
         match name {
             "STATE_RUNNABLE" => ThreadState::AsyncRunnable,
             "STATE_SLEEPING" => ThreadState::AsyncSleeping,
@@ -649,172 +833,583 @@ impl ThreadState {
     pub fn id(self) -> u8 {
         self as u8
     }
+
+    /// The thread state of an id, see [`ThreadState::id`].
+    fn from_id(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(ThreadState::None),
+            1 => Some(ThreadState::AsyncRunnable),
+            2 => Some(ThreadState::AsyncSleeping),
+            3 => Some(ThreadState::AsyncDefault),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+    use std::io::Read;
+
+    const RUNNABLE: ThreadState = ThreadState::AsyncRunnable;
+    const SLEEPING: ThreadState = ThreadState::AsyncSleeping;
+    const DEFAULT: ThreadState = ThreadState::AsyncDefault;
+
+    /// A stack sample: (sample time in ms, thread state, frames from root to leaf, count)
+    type Sample = (i64, ThreadState, &'static [&'static str], u64);
+
+    /// Builds a profile of 1 s blocks from 0 ms.
+    fn build_profile(samples: &[Sample]) -> Profile {
+        let mut builder = ProfileBuilder::new();
+        for &(sample_time_ms, thread_state, frames, count) in samples {
+            let frames: Vec<String> = frames.iter().map(|frame| frame.to_string()).collect();
+            let block_idx = (sample_time_ms / 1000) as usize;
+            builder.insert_stack_batch(thread_state, &frames, [(block_idx, count)]);
+        }
+        builder.build()
+    }
+
+    /// (stack path, thread state) -> (self samples, total samples) of every node with samples, as
+    /// `get_samples` counts them within the block idx range. In the trees of these tests, the frames
+    /// of the path of a node match that node only, so they are its pattern.
+    fn node_sample_counts(
+        profile: &Profile,
+        samples: &[Sample],
+    ) -> HashMap<(String, ThreadState), (u64, u64)> {
+        // The nodes are the stacks of the samples and their prefixes
+        let paths: BTreeSet<&[&str]> = samples
+            .iter()
+            .flat_map(|&(_, _, frames, _)| (1..=frames.len()).map(move |depth| &frames[..depth]))
+            .collect();
+        let mut sample_counts = HashMap::new();
+        for path in paths {
+            for thread_state in [ThreadState::None, RUNNABLE, SLEEPING, DEFAULT] {
+                let total_samples = profile.get_samples(path, None, &[thread_state], true);
+                if total_samples > 0 {
+                    let self_samples = profile.get_samples(path, None, &[thread_state], false);
+                    sample_counts.insert(
+                        (format!(";{}", path.join(";")), thread_state),
+                        (self_samples, total_samples),
+                    );
+                }
+            }
+        }
+        sample_counts
+    }
+
+    /// The expected sample counts of `node_sample_counts`, from the samples within the blocks
+    /// [start_idx, end_idx) of 1 s each.
+    fn expected_sample_counts(
+        samples: &[Sample],
+        start_idx: usize,
+        end_idx: usize,
+    ) -> HashMap<(String, ThreadState), (u64, u64)> {
+        let mut sample_counts: HashMap<(String, ThreadState), (u64, u64)> = HashMap::new();
+        for &(sample_time_ms, thread_state, frames, count) in samples {
+            let block_idx = (sample_time_ms / 1000) as usize;
+            if block_idx < start_idx || block_idx >= end_idx {
+                continue;
+            }
+            for depth in 1..=frames.len() {
+                let path = format!(";{}", frames[..depth].join(";"));
+                let counts = sample_counts.entry((path, thread_state)).or_default();
+                counts.1 += count;
+                if depth == frames.len() {
+                    counts.0 += count;
+                }
+            }
+        }
+        sample_counts
+    }
+
+    const SAMPLES: &[Sample] = &[
+        (0, DEFAULT, &["main", "run", "parse", "read"], 1),
+        (100, DEFAULT, &["main", "run", "parse"], 2),
+        (900, RUNNABLE, &["main", "run", "compute", "add"], 3),
+        (1100, DEFAULT, &["main", "gc"], 1),
+        (1500, SLEEPING, &["worker", "run", "compute", "add"], 4),
+        (2200, DEFAULT, &["worker", "idle"], 2),
+        (2300, DEFAULT, &["main", "run", "parse", "read"], 5),
+        (3999, RUNNABLE, &["main", "run", "parse"], 1),
+        (4000, DEFAULT, &["worker", "run", "compute", "add"], 6),
+    ];
+
+    /// The next LEB128 varint of a stream, decoded without `VarintReader`.
+    fn next_varint(stream: &[u8], pos: &mut usize) -> u64 {
+        let (mut value, mut shift) = (0, 0);
+        loop {
+            let byte = stream[*pos];
+            *pos += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            shift += 7;
+            if byte < 0x80 {
+                return value;
+            }
+        }
+    }
+
+    /// The frame names and the varints of the stream of a packed profile, decoded without
+    /// `VarintReader`.
+    fn decode_stream(packed: &PackedProfile) -> (Vec<String>, Vec<u64>) {
+        let mut stream = Vec::new();
+        flate2::read::ZlibDecoder::new(&decode_base64_chunks(&packed.data).unwrap()[..])
+            .read_to_end(&mut stream)
+            .unwrap();
+        let mut pos = 0;
+        let frame_lengths: Vec<u64> = (0..packed.num_frames)
+            .map(|_| next_varint(&stream, &mut pos))
+            .collect();
+        let frames = frame_lengths
+            .iter()
+            .map(|&length| {
+                let frame = String::from_utf8(stream[pos..pos + length as usize].to_vec());
+                pos += length as usize;
+                frame.unwrap()
+            })
+            .collect();
+        let mut values = Vec::new();
+        while pos < stream.len() {
+            values.push(next_varint(&stream, &mut pos));
+        }
+        (frames, values)
+    }
+
+    /// The packed data of a stream of frame names and then `values`.
+    fn pack_stream(frames: &[&[u8]], values: &[u64]) -> Vec<String> {
+        let mut stream = VarintStream::new();
+        stream.write(frames.iter().map(|frame| frame.len() as u64));
+        for frame in frames {
+            stream.write_bytes(frame);
+        }
+        stream.write(values.iter().copied());
+        base64_chunks(&stream.finish())
+    }
 
     #[test]
     fn samples_too_far_past_the_start_are_dropped() {
         let frames = ["main", "work"].map(String::from);
         let start_time_ms = 1_790_000_000_000;
-        let mut profile = Profile::new();
-        let mut insert = |sample_time_ms: i64, start_time_ms: i64| {
-            profile.insert_stack(
-                sample_time_ms,
+        let past_ms = start_time_ms + MAX_PROFILE_DURATION_MS as i64 + 1;
+        let kept_num_blocks = 1_000 / 20 + 1;
+        // (start time, splits, samples kept, number of blocks): only the first split is kept. A
+        // wrong start time of 0 puts an epoch timestamp decades past the start.
+        let cases = [
+            (
                 start_time_ms,
-                BUCKET_WIDTH_MS,
-                ThreadState::None,
-                &frames,
+                vec![(start_time_ms + 1_000, 1), (past_ms, 2)],
                 1,
-            )
-        };
-
-        insert(start_time_ms + 1_000, start_time_ms);
-        insert(
-            start_time_ms + MAX_PROFILE_DURATION_MS as i64 + 1,
-            start_time_ms,
-        );
-        // A wrong start time of 0 puts an epoch timestamp decades past the start.
-        insert(start_time_ms, 0);
-        insert(i64::MAX, i64::MIN);
-
-        assert_eq!(profile.blocks.len(), 1_000 / BUCKET_WIDTH_MS as usize + 1);
-        let leaf = profile.context_tree.last().unwrap();
-        assert_eq!(profile.frame_map.name(leaf.frame_id), "work");
-        assert_eq!(leaf.sample_stats[&ThreadState::None.id()].self_samples, 1);
-    }
-
-    #[test]
-    fn batch_splits_too_far_past_the_start_are_dropped() {
-        let frames = ["main", "work"].map(String::from);
-        let past_ms = MAX_PROFILE_DURATION_MS as i64 + 1;
-        let mut profile = Profile::new();
-        let mut insert = |splits: &[(i64, u64)]| {
-            profile.insert_stack_batch(0, BUCKET_WIDTH_MS, ThreadState::None, &frames, splits)
-        };
-
-        insert(&[(past_ms, 1)]);
-        insert(&[(0, 2), (past_ms, 3)]);
-
-        assert_eq!(profile.blocks.len(), 1);
-        assert_eq!(profile.context_tree.len(), 3);
-        let leaf = profile.context_tree.last().unwrap();
-        assert_eq!(leaf.sample_stats[&ThreadState::None.id()].self_samples, 2);
-    }
-
-    #[test]
-    fn test_stack_pattern_is_anchored() {
-        let mut profile = Profile::new();
-        let frames: Vec<String> = ["java.lang.Thread.run_[j]", "ComplexApp.main_[0]"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        profile.insert_stack(0, 0, 20, ThreadState::AsyncRunnable, &frames, 3);
-        profile.set_time_range(0, 1).unwrap();
-
-        assert_eq!(
-            profile.get_samples(&["ComplexApp\\.main"], None, &[], true),
-            3
-        );
-        assert_eq!(
-            profile.get_samples(
-                &["ComplexApp\\.main"],
-                Some(FrameType::Interpreted),
-                &[],
-                true
+                kept_num_blocks,
             ),
-            3
-        );
-        // A prefix of the method name must not match.
-        assert_eq!(
-            profile.get_samples(&["ComplexApp\\.ma"], None, &[], true),
-            0
-        );
-        // A top-level alternation is anchored as a whole, so "x|ComplexApp\.ma" doesn't
-        // match "ComplexApp.main" through the unanchored second branch.
-        assert_eq!(
-            profile.get_samples(&["x|ComplexApp\\.ma"], None, &[], true),
-            0
-        );
-        assert_eq!(
-            profile.get_samples(&["x|ComplexApp\\.main"], None, &[], true),
-            3
-        );
+            (0, vec![(start_time_ms, 4)], 0, 0),
+            (i64::MIN, vec![(i64::MAX, 8)], 0, 0),
+        ];
+        for (start_time_ms, splits, samples_kept, num_blocks) in cases {
+            let mut profiler = Profiler::new_with_block_width(start_time_ms, 20);
+            profiler.insert_stack_batch("cpu", ThreadState::None, &frames, &splits);
+            let profile = profiler.profile_builders.remove("cpu").unwrap().build();
+            let samples = profile.get_samples(&["main", "work"], None, &[ThreadState::None], false);
+            assert_eq!(samples, samples_kept);
+            assert_eq!(profile.node_samples.num_blocks(), num_blocks);
+        }
     }
 
     #[test]
-    fn test_cpp_frames_have_their_own_type() {
+    fn test_block_width_grows_with_the_collection_duration() {
+        let mut init_params = InitParams::default();
+        for (period, width_ms) in [
+            (0, 20),
+            (15 * 60 + 59, 20),
+            (16 * 60, 50),
+            (59 * 60, 500),
+            (60 * 60, 1000),
+            (61 * 60, 1200),
+            (112 * 60, 1875),
+            (113 * 60, 2000),
+            (24 * 60 * 60, 2000),
+        ] {
+            init_params.period = period;
+            assert_eq!(block_width_ms(&init_params), width_ms, "{period} s");
+        }
+        // Widths grow, and divide a second below an hour or a minute after
+        for rows in BLOCK_WIDTHS_MS.windows(2) {
+            assert!(rows[0].0 < rows[1].0 && rows[0].1 < rows[1].1);
+        }
+        for &(max_minutes, width_ms) in &BLOCK_WIDTHS_MS {
+            if max_minutes < 60 {
+                assert!(width_ms < 1000 && 1000u64.is_multiple_of(width_ms));
+            } else {
+                assert!(60_000u64.is_multiple_of(width_ms));
+            }
+        }
+    }
+
+    #[test]
+    fn test_block_width_follows_the_collection_duration_else_the_period() {
+        let start = chrono::DateTime::from_timestamp_millis(1_790_000_000_000).unwrap();
+        let mut init_params = InitParams {
+            period: 3600,
+            collection_start: Some(TimeEnum::DateTime(start)),
+            ..Default::default()
+        };
+        let mut ran_for = |duration: chrono::Duration| {
+            init_params.collection_end = Some(TimeEnum::DateTime(start + duration));
+            block_width_ms(&init_params)
+        };
+        // Running past the period by less than a minute, and by a minute
+        assert_eq!(ran_for(chrono::Duration::seconds(3659)), 1000);
+        assert_eq!(ran_for(chrono::Duration::minutes(61)), 1200);
+        // Stopped early
+        assert_eq!(ran_for(chrono::Duration::minutes(30)), 200);
+        init_params.collection_end = None;
+        assert_eq!(block_width_ms(&init_params), 1000);
+    }
+
+    #[test]
+    fn test_profiler_unpacks_profiles_within_the_time_range() {
+        // The profile starts 700 ms into its first block of 1 s
+        let first_block_ms = 1_790_000_000_000;
+        let start_time_ms = first_block_ms + 700;
+        let frames = ["main"].map(String::from);
+        let mut profiler = Profiler::new_with_block_width(start_time_ms, 1000);
+        // Blocks 0, 1, 4, 5 and 9
+        for (offset_ms, count) in [
+            (800, 1),
+            (1_200, 10),
+            (4_400, 100),
+            (5_100, 1_000),
+            (9_800, 10_000),
+        ] {
+            for profile_type in ["cpu", "wall"] {
+                let sample_time_ms = first_block_ms + offset_ms;
+                profiler.insert_stack(profile_type, sample_time_ms, RUNNABLE, &frames, count);
+            }
+        }
+        profiler.finish_build();
+        let json = serde_json::to_string(&profiler).unwrap();
+        let mut profiler: Profiler = serde_json::from_str(&json).unwrap();
+        assert!(profiler.profiles.is_empty());
+
+        // Blocks 5 to 9, counted from the first block rather than from the start time. A range
+        // applies to the profiles unpacked later, and only the queried profile is unpacked.
+        profiler.set_time_range(first_block_ms + 5_000, first_block_ms + 9_999);
+        assert_eq!(profiler.get_total_samples("cpu", &[RUNNABLE]), 11_000);
+        assert_eq!(profiler.profiles.keys().collect::<Vec<_>>(), ["cpu"]);
+        // The block of the end time is included. A range applies to the profiles already unpacked.
+        profiler.set_time_range(start_time_ms, first_block_ms + 9_900);
+        assert_eq!(profiler.get_total_samples("cpu", &[RUNNABLE]), 11_111);
+        assert_eq!(profiler.get_total_samples("alloc", &[RUNNABLE]), 0);
+        // An inverted range within a block, or one that ends before the first block, has no
+        // blocks, and a range of one ms has its block
+        profiler.set_time_range(first_block_ms + 9_900, first_block_ms + 9_850);
+        assert_eq!(profiler.get_total_samples("cpu", &[RUNNABLE]), 0);
+        profiler.set_time_range(first_block_ms - 1_000, first_block_ms - 1);
+        assert_eq!(profiler.get_total_samples("cpu", &[RUNNABLE]), 0);
+        profiler.set_time_range(first_block_ms + 9_850, first_block_ms + 9_850);
+        assert_eq!(profiler.get_total_samples("cpu", &[RUNNABLE]), 10_000);
+
+        // A profile that cannot be unpacked has no samples
+        let wall = profiler.packed_profiles.get_mut("wall").unwrap();
+        wall.data.clear();
+        assert_eq!(profiler.get_total_samples("wall", &[RUNNABLE]), 0);
+
+        // Only the packed profiles are serialized
+        let json = serde_json::to_value(&profiler).unwrap();
+        let mut fields: Vec<&String> = json.as_object().unwrap().keys().collect();
+        fields.sort();
+        assert_eq!(
+            fields,
+            [
+                "block_width_ms",
+                "metadata",
+                "packed_profiles",
+                "start_time_ms"
+            ]
+        );
+        assert_eq!(json["packed_profiles"]["cpu"]["num_blocks"], 10);
+    }
+
+    #[test]
+    fn test_packed_profile_layout() {
+        let profile = build_profile(&[
+            (100, RUNNABLE, &["main", "parse", "read"], 1),
+            (150, RUNNABLE, &["main", "parse", "read"], 1),
+            (200, RUNNABLE, &["main", "parse"], 2),
+            (1400, RUNNABLE, &["main", "parse", "read"], 3),
+            (1700, SLEEPING, &["main", "load", "read"], 300),
+            (2600, RUNNABLE, &["main", "parse", "decode"], 2),
+        ]);
+        // [root], main, parse, read, decode, load, read in depth-first order
+        assert_eq!(profile.node_subtree_ends, [7, 7, 5, 4, 5, 7, 7]);
+        let packed = PackedProfile::from(profile);
+
+        let (frames, values) = decode_stream(&packed);
+        assert_eq!(
+            frames,
+            ["[root]", "main", "parse", "read", "load", "decode"]
+        );
+        assert_eq!(
+            (packed.num_frames, packed.num_nodes, packed.num_blocks),
+            (6, 7, 3)
+        );
+        assert_eq!(packed.thread_states, [1, 2]);
+        assert_eq!(packed.blocks_sizes, [4, 1]);
+        #[rustfmt::skip]
+        let expected = [
+            // Frame ids and depths of the nodes. decode was inserted last, and is renumbered in
+            // depth-first order: [root], main, parse, read, decode, load, read
+            0, 1, 2, 3, 5, 4, 3,
+            0, 1, 2, 3, 3, 2, 3,
+            // Runnable block offset deltas, leaf nodes as deltas, and counts: parse 2 and read 1 + 1
+            // in block 0, read 3 in block 1, and decode 2 in block 2
+            2, 1, 1,
+            2, 1, 3, 4,
+            2, 2, 3, 2,
+            // Sleeping, which first appears in block 1: read under load 300
+            0, 1, 0,
+            6,
+            300,
+        ];
+        assert_eq!(values, expected);
+    }
+
+    #[test]
+    fn test_sample_counts_within_block_idx_range() {
+        let mut profile = build_profile(SAMPLES);
+        assert_eq!(profile.node_samples.num_blocks(), 5);
+        assert_eq!(
+            node_sample_counts(&profile, SAMPLES),
+            expected_sample_counts(SAMPLES, 0, 5)
+        );
+
+        for (start_idx, end_idx) in [(1, 3), (2, 2), (3, 100), (0, 1), (6, 8)] {
+            profile.set_block_idx_range((start_idx, end_idx));
+            assert_eq!(
+                node_sample_counts(&profile, SAMPLES),
+                expected_sample_counts(SAMPLES, start_idx, end_idx),
+                "block idx range [{start_idx}, {end_idx})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_get_total_samples() {
+        let mut profile = build_profile(SAMPLES);
+        assert_eq!(profile.get_total_samples(&[]), 25);
+        assert_eq!(profile.get_total_samples(&[DEFAULT]), 17);
+        assert_eq!(profile.get_total_samples(&[RUNNABLE, SLEEPING]), 8);
+        assert_eq!(profile.get_total_samples(&[ThreadState::None]), 0);
+
+        // Blocks 1 and 2
+        profile.set_block_idx_range((1, 3));
+        assert_eq!(profile.get_total_samples(&[]), 12);
+        assert_eq!(profile.get_total_samples(&[DEFAULT]), 8);
+    }
+
+    #[test]
+    fn test_get_samples() {
+        let mut profile = build_profile(&[
+            (0, DEFAULT, &["main", "a", "b"], 2),
+            (1500, DEFAULT, &["main", "a"], 1),
+            (2500, RUNNABLE, &["main", "c", "a"], 4),
+            (500, DEFAULT, &["worker", "a_[j]"], 5),
+            (600, DEFAULT, &["main", "a", "x", "a"], 7),
+            (
+                0,
+                RUNNABLE,
+                &["java.lang.Thread.run_[j]", "ComplexApp.main_[0]"],
+                3,
+            ),
+            (
+                0,
+                RUNNABLE,
+                &[
+                    "java.lang.Object.wait_[j]",
+                    "JVM_MonitorWait",
+                    "os::PlatformEvent::park_[c]",
+                ],
+                2,
+            ),
+        ]);
+        let (jit, native, cpp) = (
+            Some(FrameType::Jit),
+            Some(FrameType::Native),
+            Some(FrameType::Cpp),
+        );
+        let interpreted = Some(FrameType::Interpreted);
+        /// (pattern, frame type, thread states, total samples, expected samples)
+        type Case = (
+            &'static [&'static str],
+            Option<FrameType>,
+            &'static [ThreadState],
+            bool,
+            u64,
+        );
+        let cases: &[Case] = &[
+            // The total samples stop at the shallowest match, and the self samples include the
+            // deeper matches
+            (&["a"], None, &[], true, 10 + 4 + 5),
+            (&["a"], None, &[], false, 1 + 7 + 4 + 5),
+            // x starts where the subtree of b ends, so it is counted too
+            (&["b|x"], None, &[], true, 2 + 7),
+            (&["main", "a"], None, &[], true, 10 + 4),
+            (&["main", "b"], None, &[], false, 2),
+            (&["main", "x", "a"], None, &[], true, 7),
+            (&["a", "a"], None, &[], false, 7),
+            (&["worker"], None, &[], false, 0),
+            // The root matches no regex
+            (&[".*", "worker"], None, &[], true, 0),
+            // worker comes right after the subtree of main, so it is not under main
+            (&["main", "worker", "a"], None, &[], true, 0),
+            (&["nothing"], None, &[], true, 0),
+            (&[], None, &[], true, 0),
+            // The frame type applies to the last frame of the pattern
+            (&["a"], jit, &[], true, 5),
+            (&["a"], native, &[], true, 10 + 4),
+            // Regex patterns
+            (&["(b|c)"], None, &[], true, 2 + 4),
+            (&[r"\w+", "a"], None, &[], true, 10 + 4 + 5),
+            // Thread states
+            (&["a"], None, &[DEFAULT], true, 10 + 5),
+            (&["a"], None, &[RUNNABLE], true, 4),
+            (&["a"], None, &[SLEEPING], true, 0),
+            // A pattern is anchored at both ends, so a prefix of a method name doesn't match, and a
+            // top-level alternation is anchored as a whole
+            (&[r"ComplexApp\.main"], None, &[], true, 3),
+            (&[r"ComplexApp\.main"], interpreted, &[], true, 3),
+            (&[r"ComplexApp\.ma"], None, &[], true, 0),
+            (&[r"y|ComplexApp\.ma"], None, &[], true, 0),
+            (&[r"y|ComplexApp\.main"], None, &[], true, 3),
+            // C++ frames have their own type, and an extern "C" entry point inside the JVM stays
+            // native
+            (&["os::PlatformEvent::park"], cpp, &[], true, 2),
+            (&["os::PlatformEvent::park"], None, &[], true, 2),
+            (&["os::PlatformEvent::park"], native, &[], true, 0),
+            (&["JVM_MonitorWait"], native, &[], true, 2),
+        ];
+        for &(pattern, frame_type, thread_states, total_samples, expected) in cases {
+            assert_eq!(
+                profile.get_samples(pattern, frame_type, thread_states, total_samples),
+                expected,
+                "{pattern:?} {frame_type:?} {thread_states:?} total_samples={total_samples}"
+            );
+        }
         assert_eq!(FrameType::from_jfr_name("C++").literal_suffix(), "_[c]");
         assert_eq!(FrameType::from_jfr_name("Native").literal_suffix(), "");
 
-        let mut profile = Profile::new();
-        let frames: Vec<String> = [
-            "java.lang.Object.wait_[j]",
-            "JVM_MonitorWait",
-            "os::PlatformEvent::park_[c]",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        profile.insert_stack(0, 0, 20, ThreadState::AsyncRunnable, &frames, 2);
-        profile.set_time_range(0, 1).unwrap();
+        // Block 0 only
+        profile.set_block_idx_range((0, 1));
+        assert_eq!(profile.get_samples(&["a"], None, &[], true), 9 + 5);
+        assert_eq!(profile.get_samples(&["main", "c"], None, &[], true), 0);
 
-        let park = &["os::PlatformEvent::park"];
-        assert_eq!(
-            profile.get_samples(park, Some(FrameType::Cpp), &[], true),
-            2
-        );
-        assert_eq!(profile.get_samples(park, None, &[], true), 2);
-        assert_eq!(
-            profile.get_samples(park, Some(FrameType::Native), &[], true),
-            0
-        );
-        // An extern "C" entry point inside the JVM stays Native.
-        assert_eq!(
-            profile.get_samples(&["JVM_MonitorWait"], Some(FrameType::Native), &[], true),
-            2
-        );
+        // 100 nested frames, so a set of the nodes takes two words
+        let profile = build_profile(&[(0, DEFAULT, &["a"; 100], 1)]);
+        assert_eq!(profile.get_samples(&["a"], None, &[], false), 1);
     }
 
     #[test]
-    fn test_insert_stack_batch_matches_insert_stack_per_run() {
-        let frames: Vec<String> = ["java.lang.Thread.run_[j]", "java.lang.Object.wait_[j]"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let state = ThreadState::AsyncSleeping;
-        // Splits in blocks 0, 1 and 3 of 20 ms blocks starting at 1,000 ms.
-        let splits = [(1_000, 2), (1_025, 3), (1_070, 1)];
+    fn test_pack_round_trip() {
+        // Counts of several varint bytes, also past 32 bits, and block 5 without samples
+        let more_samples: &[Sample] = &[
+            (2500, RUNNABLE, &["main", "run"], 300),
+            (6500, SLEEPING, &["worker", "idle"], 5_000_000_000),
+        ];
+        let samples = [SAMPLES, more_samples].concat();
+        // Through JSON, as in the run data and the report
+        let json = serde_json::to_string(&PackedProfile::from(build_profile(&samples))).unwrap();
+        let unpacked = serde_json::from_str::<PackedProfile>(&json)
+            .unwrap()
+            .unpack()
+            .unwrap();
 
-        let mut batched = Profile::new();
-        batched.insert_stack_batch(1_000, 20, state, &frames, &splits);
-        let mut per_run = Profile::new();
-        for &(time_ms, count) in &splits {
-            per_run.insert_stack(time_ms, 1_000, 20, state, &frames, count);
-        }
-
-        let stats = |p: &Profile| -> Vec<Option<(u64, u64)>> {
-            p.context_tree
-                .iter()
-                .map(|n| {
-                    n.sample_stats
-                        .get(&state.id())
-                        .map(|s| (s.total_samples, s.self_samples))
-                })
-                .collect()
-        };
-        assert_eq!(batched.blocks, per_run.blocks);
-        assert_eq!(stats(&batched), stats(&per_run));
-
-        // The leaf (node 2) holds all 6 samples, split across their blocks.
-        assert_eq!(stats(&batched), vec![None, Some((6, 0)), Some((6, 6))]);
-        let leaf_count = |block: usize| batched.blocks[block].get(&state.id()).map(|m| m[&2]);
-        assert_eq!(batched.blocks.len(), 4);
+        assert_eq!(unpacked.node_samples.num_blocks(), 7);
         assert_eq!(
-            (0..4).map(leaf_count).collect::<Vec<_>>(),
-            vec![Some(2), Some(3), None, Some(1)]
+            node_sample_counts(&unpacked, &samples),
+            expected_sample_counts(&samples, 0, 7)
         );
+        // Packed again, it is the same, so every array was unpacked as it was
+        let repacked = serde_json::to_string(&PackedProfile::from(unpacked)).unwrap();
+        assert_eq!(repacked, json);
+
+        // A profile without samples
+        let empty = PackedProfile::from(Profile::empty()).unpack().unwrap();
+        assert_eq!(empty.node_samples.num_blocks(), 0);
+        assert_eq!(empty.get_total_samples(&[]), 0);
+    }
+
+    #[test]
+    fn test_unpack_rejects_invalid_profiles() {
+        let valid = PackedProfile::from(build_profile(SAMPLES));
+        assert!(valid.unpack().is_ok());
+        // 13 nodes, 5 blocks, and the thread states 1, 2 and 3 with blocks sizes 2, 1 and 6
+        assert_eq!(valid.num_nodes, 13);
+        assert_eq!(valid.blocks_sizes, [2, 1, 6]);
+        let assert_invalid = |change: &dyn Fn(&mut PackedProfile)| {
+            let mut invalid = valid.clone();
+            change(&mut invalid);
+            assert!(invalid.unpack().is_err(), "{invalid:?}");
+        };
+
+        assert_invalid(&|packed| packed.num_nodes = 0);
+        assert_invalid(&|packed| packed.num_nodes = 14);
+        assert_invalid(&|packed| packed.num_blocks = 6);
+        assert_invalid(&|packed| packed.thread_states = vec![1, 2]);
+        assert_invalid(&|packed| packed.thread_states = vec![1, 1, 3]);
+        assert_invalid(&|packed| packed.thread_states = vec![1, 2, 9]);
+        assert_invalid(&|packed| packed.data.clear());
+        assert_invalid(&|packed| packed.data = vec!["not base64".to_string()]);
+
+        let (frames, values) = decode_stream(&valid);
+        let frames: Vec<&[u8]> = frames.iter().map(|frame| frame.as_bytes()).collect();
+        assert_invalid(&|packed| packed.data = pack_stream(&frames, &values[..values.len() - 1]));
+        // A frame name that is not UTF-8
+        let mut invalid_frames = frames.clone();
+        invalid_frames[1] = &[0xff];
+        assert_invalid(&|packed| packed.data = pack_stream(&invalid_frames, &values));
+        // The frame ids, depths, and then the block offset deltas, leaf nodes and counts of thread
+        // state 1
+        let (depths, block_offset_deltas, leaf_nodes) = (13, 26, 31);
+        for (idx, invalid_value) in [
+            (1, 100),
+            (1, 1 << 32),
+            (depths, 1),
+            (depths + 1, 2),
+            // The last node, so that only its own depth is invalid
+            (depths + 12, 0),
+            (leaf_nodes, 1000),
+            (block_offset_deltas, 3),
+        ] {
+            let mut invalid_values = values.clone();
+            invalid_values[idx] = invalid_value;
+            assert_invalid(&|packed| packed.data = pack_stream(&frames, &invalid_values));
+        }
+    }
+
+    #[test]
+    fn test_insert_stack_batch_matches_insert_per_split() {
+        let frames = ["java.lang.Thread.run_[j]", "java.lang.Object.wait_[j]"].map(String::from);
+        let block_splits = [(0, 2), (1, 3), (3, 1)];
+
+        let mut batched = ProfileBuilder::new();
+        batched.insert_stack_batch(SLEEPING, &frames, block_splits);
+        let mut per_split = ProfileBuilder::new();
+        for block_split in block_splits {
+            per_split.insert_stack_batch(SLEEPING, &frames, [block_split]);
+        }
+        let (batched, per_split) = (batched.build(), per_split.build());
+        assert_eq!(
+            batched.frames.node_frame_ids(),
+            per_split.frames.node_frame_ids()
+        );
+        assert_eq!(batched.node_subtree_ends, per_split.node_subtree_ends);
+        // The leaf (node 2) holds all 6 samples, split across their blocks.
+        assert_eq!(batched.node_samples.num_blocks(), 4);
+        let batched_blocks = batched.node_samples.into_blocks();
+        assert_eq!(batched_blocks, per_split.node_samples.into_blocks());
+
+        let blocks = &batched_blocks[&SLEEPING];
+        assert_eq!(blocks.leaf_nodes, [2, 2, 2]);
+        assert_eq!(blocks.num_samples, [2, 3, 1]);
+        assert_eq!(blocks.block_offsets, [0, 1, 2, 2, 3]);
     }
 }

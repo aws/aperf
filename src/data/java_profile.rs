@@ -1,11 +1,9 @@
-use crate::data::common::data_formats::{
-    AperfData, GraphData, GraphGroup, Profiler, ProfilingData,
-};
+use crate::data::common::data_formats::{AperfData, GraphData, GraphGroup, ProfilingData};
 use crate::data::common::utils::copy_graph_and_update_graph_data;
 use crate::data::{Data, ProcessData};
 use crate::data_processing::ReportParams;
 use crate::find_file;
-use crate::profiling::Profile;
+use crate::profiling::Profiler;
 use anyhow::Result;
 use log::error;
 use serde::{Deserialize, Serialize};
@@ -345,7 +343,7 @@ impl CollectData for JavaProfileRaw {
                 };
 
                 // Generate Profiler from JFR
-                match jfr::build_java_profiler_data(&jfr_path, events_path) {
+                match jfr::build_java_profiler_data(&jfr_path, init_params, events_path) {
                     Ok(mut profiler) => {
                         profiler.metadata = jfr::parse_jfr_metadata(&metadata_json);
                         if let Ok(json) = serde_json::to_string(&profiler) {
@@ -488,10 +486,7 @@ impl ProcessData for JavaProfile {
             // Ensure every profiling metric has an entry so the frontend renders a
             // tab for it even when the JFR contained no events for that metric.
             for metric in PROFILE_METRICS {
-                profiler
-                    .profiles
-                    .entry(metric.to_string())
-                    .or_insert_with(Profile::new);
+                profiler.add_empty_profile(metric);
             }
 
             profiling_data
