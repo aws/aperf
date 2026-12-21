@@ -870,7 +870,7 @@ mod tests {
         let mut data_processors = make_aperf_metric_processors(&[]);
         insert_kernel_overhead(
             &mut data_processors,
-            &["aperf_bpf_programs", "perf_mux_hrtimer_handler"],
+            &["aperf_bpf_off_cpu", "perf_mux_hrtimer_handler"],
             vec![0, 1000, 2000],
         );
 
@@ -881,7 +881,7 @@ mod tests {
         // The source's own "total" is not copied, but recomputed.
         assert_eq!(
             series_names(metric),
-            vec!["total", "aperf_bpf_programs", "perf_mux_hrtimer_handler"]
+            vec!["total", "aperf_bpf_off_cpu", "perf_mux_hrtimer_handler"]
         );
         assert_eq!(metric.series[0].values, vec![1.0; 3]);
     }

@@ -191,7 +191,7 @@ fn compile_bpf_programs() -> Result<()> {
         .collect();
     sources.sort();
 
-    for file_name in sources {
+    for file_name in &sources {
         let src = format!("{PROG_DIR}/{file_name}");
         let obj = out_dir.join(file_name.replace(".bpf.c", ".bpf.o"));
         let status = Command::new(clang)
@@ -219,5 +219,15 @@ fn compile_bpf_programs() -> Result<()> {
             anyhow::bail!("`{clang}` failed to compile {src} ({status})");
         }
     }
+
+    // The program names, which src/ebpf/mod.rs passes to embed_ebpf_programs!.
+    let program_names: Vec<String> = sources
+        .iter()
+        .map(|file_name| format!("{:?}", file_name.trim_end_matches(".bpf.c")))
+        .collect();
+    std::fs::write(
+        out_dir.join("ebpf_program_objects.rs"),
+        format!("embed_ebpf_programs!({});\n", program_names.join(", ")),
+    )?;
     Ok(())
 }

@@ -243,9 +243,9 @@ These series show the kernel's work on APerf's behalf while no APerf thread is r
 * \`perf_swevent_hrtimer\` - taking each cpu-clock profile sample.
 * \`__perf_event_read\` - reading PMU counters on the CPU that counts them, for example when another CPU asks for the value.
 * \`arm_spe_pmu_irq_handler\` - handling Arm SPE buffer interrupts.
-* \`aperf_bpf_programs\` - the run time of APerf's own BPF programs, which they measure themselves.
+* \`aperf_bpf_<program>\`, such as \`aperf_bpf_irq_time\` and \`aperf_bpf_off_cpu\` - the run time of each of APerf's own eBPF programs, which they measure themselves.
 
-The kernel functions are timed with eBPF entry/exit probes, which leave out calls made while an APerf thread is running, since that time is already part of the APerf process CPU time. They also include work for other tools' perf events on the system. \`aperf_bpf_programs\` leaves out the probes' runs at those calls too, but includes off-CPU profiling's runs at APerf's own context switches, part of which is also in the APerf process CPU time.
+The kernel functions are timed with eBPF entry/exit probes, which leave out calls made while an APerf thread is running, since that time is already part of the APerf process CPU time. They also include work for other tools' perf events on the system. \`aperf_bpf_irq_time\`, the probes' own run time, leaves out their runs at those calls too. \`aperf_bpf_off_cpu\` includes off-CPU profiling's runs at APerf's own context switches, part of which is also in the APerf process CPU time.
 `;
 
 export const PAGE_SIZE_INVESTIGATION = `

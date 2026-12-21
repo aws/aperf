@@ -1,5 +1,5 @@
 use aperf::data::aperf_kernel_times::{
-    AperfKernelTimes, AperfKernelTimesRaw, BPF_PROGRAMS_SERIES, KERNEL_OVERHEAD_METRIC,
+    AperfKernelTimes, AperfKernelTimesRaw, BPF_PROGRAM_SERIES_PREFIX, KERNEL_OVERHEAD_METRIC,
 };
 use aperf::data::common::common_raw_data::TimeSeriesDataBuilder;
 use aperf::data::common::data_formats::{AperfData, TimeSeriesData};
@@ -8,6 +8,11 @@ use aperf::data_processing::ReportParams;
 use chrono::{DateTime, Duration, Utc};
 
 const MS: u64 = 1_000_000;
+
+/// The kernel overhead series of the eBPF program `program_name`.
+fn bpf_series(program_name: &str) -> String {
+    format!("{BPF_PROGRAM_SERIES_PREFIX}{program_name}")
+}
 
 fn sample(time: DateTime<Utc>, function_ns: Vec<(&str, u64)>, bpf_program_ns: Option<u64>) -> Data {
     let mut raw = AperfKernelTimesRaw::new();
@@ -81,7 +86,8 @@ fn test_kernel_overhead_is_in_cores() {
     let data = kernel_overhead(raw_data(3));
     let values = |series| series_values(&data, KERNEL_OVERHEAD_METRIC, series);
     assert_zero_then_close(&values("perf_mux_hrtimer_handler"), 0.75);
-    assert_zero_then_close(&values(BPF_PROGRAMS_SERIES), 0.1);
+    let off_cpu = bpf_series("off_cpu");
+    assert_zero_then_close(&values(&off_cpu), 0.1);
     assert_zero_then_close(&values("total"), 0.85);
 }
 
@@ -111,8 +117,10 @@ fn test_bpf_programs_are_left_out_if_none_was_loaded() {
         .map(|series| series.series_name.as_str())
         .collect();
     assert!(
-        !series_names.contains(&BPF_PROGRAMS_SERIES),
-        "{series_names:?} has {BPF_PROGRAMS_SERIES}"
+        !series_names
+            .iter()
+            .any(|name| name.starts_with(BPF_PROGRAM_SERIES_PREFIX)),
+        "{series_names:?} has a {BPF_PROGRAM_SERIES_PREFIX} series"
     );
     assert_eq!(
         series_names.get(metric.stats_series_idx),
@@ -123,7 +131,7 @@ fn test_bpf_programs_are_left_out_if_none_was_loaded() {
 }
 
 #[test]
-fn test_bpf_objects_are_summed_and_malformed_lines_are_skipped() {
+fn test_each_bpf_program_has_a_series_and_malformed_lines_are_skipped() {
     let start = Utc::now();
     let at = |s| start + Duration::seconds(s);
     let data = |time, data: &str| {
@@ -145,7 +153,12 @@ fn test_bpf_objects_are_summed_and_malformed_lines_are_skipped() {
     ]);
     let values = |series| series_values(&data, KERNEL_OVERHEAD_METRIC, series);
     assert_zero_then_close(&values("perf_mux_hrtimer_handler"), 0.5);
-    assert_zero_then_close(&values(BPF_PROGRAMS_SERIES), 0.05);
+    let (off_cpu, mux) = (
+        bpf_series("off_cpu"),
+        bpf_series("perf_mux_hrtimer_handler"),
+    );
+    assert_zero_then_close(&values(&off_cpu), 0.03);
+    assert_zero_then_close(&values(&mux), 0.02);
     assert_zero_then_close(&values("total"), 0.55);
 }
 
@@ -158,7 +171,7 @@ fn test_bpf_programs_are_reported_without_kernel_functions() {
         sample(at(1), vec![], Some(40 * MS)),
     ]);
     assert_zero_then_close(
-        &series_values(&data, KERNEL_OVERHEAD_METRIC, BPF_PROGRAMS_SERIES),
+        &series_values(&data, KERNEL_OVERHEAD_METRIC, &bpf_series("off_cpu")),
         0.04,
     );
 }
@@ -185,7 +198,7 @@ fn test_a_read_that_was_skipped_spreads_the_next_one_over_both_intervals() {
     assert!(mux[1].is_nan(), "{mux:?} has a value at the skipped read");
     assert_zero_then_close(&mux, 0.1);
     assert_zero_then_close(
-        &series_values(&data, KERNEL_OVERHEAD_METRIC, BPF_PROGRAMS_SERIES),
+        &series_values(&data, KERNEL_OVERHEAD_METRIC, &bpf_series("off_cpu")),
         0.06,
     );
 }

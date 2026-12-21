@@ -7,12 +7,11 @@
 use crate::data::common::utils::get_sub_process_duration_seconds;
 use crate::data::TimeEnum;
 use crate::data_collection::InitParams;
-use crate::ebpf::{bpf_run_time, preconditions, program};
+use crate::ebpf::{preconditions, EbpfProgram};
 use crate::profiling::perf::clock_ns;
 use crate::PDError;
 use anyhow::Result;
 use aya::maps::{HashMap as AyaHashMap, PerCpuArray, StackTraceMap};
-use aya::programs::BtfTracePoint;
 use log::debug;
 use std::collections::HashMap;
 use std::fs;
@@ -20,8 +19,6 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::mem::{offset_of, size_of, size_of_val};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-
-static OFF_CPU_BPF: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/off_cpu.bpf.o"));
 
 /// Profile only this process (tgid); 0 profiles all processes.
 const OFF_CPU_TARGET_TGID: u32 = 0;
@@ -134,7 +131,7 @@ pub struct OffCpuCapture {
 /// drains the COUNTS map every interval, and reads the stacks and counters at finish.
 #[derive(Debug)]
 pub struct OffCpuProfiler {
-    ebpf: aya::Ebpf,
+    program: EbpfProgram,
     writer: Option<BufWriter<fs::File>>,
     peak_counts_entries: u64,
     bucket_ns: u64,
@@ -146,7 +143,13 @@ pub struct OffCpuProfiler {
 impl OffCpuProfiler {
     /// Check preconditions and load the eBPF program into the kernel without attaching it
     pub fn load(init_params: &InitParams) -> Result<Self> {
-        let btf = preconditions::check_preconditions().map_err(precondition_error)?;
+        if !init_params.ebpf_enabled {
+            return Err(PDError::DependencyError(
+                "Off-CPU eBPF profiling cannot run (eBPF collection disabled); drop --profile-off-cpu to profile on-CPU only"
+                    .to_string(),
+            )
+            .into());
+        }
         preconditions::warn_if_kallsyms_hidden();
 
         // Ten off-CPU buckets per interval, so the COUNTS-key count stays bounded regardless of -i.
@@ -157,8 +160,21 @@ impl OffCpuProfiler {
         );
         let epoch_offset_ns =
             clock_ns(libc::CLOCK_REALTIME).saturating_sub(clock_ns(libc::CLOCK_MONOTONIC));
-        let ebpf = match load_program(btf, stop_at_ns, bucket_ns, epoch_offset_ns) {
-            Ok(ebpf) => ebpf,
+
+        let loaded = EbpfProgram::from_file("off_cpu")
+            .override_global("target_tgid", OFF_CPU_TARGET_TGID)
+            .override_global("min_block_ns", OFF_CPU_MIN_BLOCK_NS)
+            .override_global("stop_at_ns", stop_at_ns)
+            .override_global("bucket_ns", bucket_ns)
+            .override_global("epoch_offset_ns", epoch_offset_ns)
+            .create()
+            .and_then(|mut program| {
+                program.load_btf_tracepoint_function("aperf_off_cpu", "sched_switch")?;
+                Ok(program)
+            });
+
+        let program = match loaded {
+            Ok(program) => program,
             Err(e) => {
                 debug!("Off-CPU eBPF load error: {e:?}");
                 let summary = format!("{e:#}");
@@ -180,7 +196,7 @@ impl OffCpuProfiler {
         };
 
         Ok(OffCpuProfiler {
-            ebpf,
+            program,
             writer: None,
             peak_counts_entries: 0,
             bucket_ns,
@@ -191,12 +207,23 @@ impl OffCpuProfiler {
     }
 
     pub fn attach(&mut self, run_data_dir: &Path) -> Result<()> {
-        let writer = attach_program(&mut self.ebpf, run_data_dir).map_err(|e| {
+        let attach_failed = |e: anyhow::Error| -> anyhow::Error {
             PDError::DependencyError(format!(
                 "Off-CPU eBPF profiling cannot run (attach failed): {e:#}; drop --profile-off-cpu to profile on-CPU only"
             ))
-        })?;
-        self.writer = Some(writer);
+            .into()
+        };
+        self.program
+            .attach_function("aperf_off_cpu")
+            .map_err(attach_failed)?;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(events_file_path(run_data_dir))
+            .map_err(|e| attach_failed(e.into()))?;
+        self.writer = Some(BufWriter::new(file));
         self.start_time_ms = (clock_ns(libc::CLOCK_REALTIME) / 1_000_000) as i64;
         debug!("Off-CPU eBPF profiling attached to sched:sched_switch.");
         Ok(())
@@ -217,11 +244,7 @@ impl OffCpuProfiler {
     /// Detach, drain the remaining COUNTS entries, close threads still off-CPU, flush the events
     /// file, and return the `OffCpuCapture`.
     pub fn finish(&mut self, init_params: &InitParams) -> Result<OffCpuCapture> {
-        if let Some(prog) = self.ebpf.program_mut("aperf_off_cpu") {
-            if let Ok(prog) = <&mut BtfTracePoint>::try_from(prog) {
-                let _ = prog.unload();
-            }
-        }
+        let _ = self.program.unload_function("aperf_off_cpu");
 
         // End at the real collection end, on the kernel's clock. The program stops at stop_at_ns,
         // so a START entry may belong to a thread that woke after it.
@@ -236,10 +259,9 @@ impl OffCpuProfiler {
             Vec::new()
         });
         let (mut unfinished, mut unfinished_ns) = (0, 0);
-        if let Some(start) = self
-            .ebpf
-            .map("START")
-            .and_then(|map| AyaHashMap::<_, u32, OffCpuStart>::try_from(map).ok())
+        if let Ok(start) = self
+            .program
+            .get_map::<AyaHashMap<_, u32, OffCpuStart>>("START")
         {
             let end_epoch_ns = end_ns + self.epoch_offset_ns;
             for (_, s) in start.iter().flatten() {
@@ -279,9 +301,9 @@ impl OffCpuProfiler {
 
         // Stack ids are stable (no REUSE_STACKID), so one dump at finish resolves every event's ids.
         let dump_stacks = |name: &str| -> HashMap<u32, Vec<u64>> {
-            self.ebpf
-                .map(name)
-                .and_then(|map| StackTraceMap::try_from(map).ok())
+            self.program
+                .get_map::<StackTraceMap<_>>(name)
+                .ok()
                 .map(|stacks| {
                     stacks
                         .iter()
@@ -297,9 +319,9 @@ impl OffCpuProfiler {
         let ustacks = dump_stacks("USTACK_TRACES");
 
         let stats = self
-            .ebpf
-            .map("OFF_CPU_STATS")
-            .and_then(|map| PerCpuArray::<_, u64>::try_from(map).ok());
+            .program
+            .get_map::<PerCpuArray<_, u64>>("OFF_CPU_STATS")
+            .ok();
         let stat = |idx: u32| -> u64 {
             stats
                 .as_ref()
@@ -370,11 +392,8 @@ impl OffCpuProfiler {
     /// buckets behind while attached: get+remove isn't atomic with the kernel's lookup+add, which can
     /// outlive its bucket.
     fn drain_counts(&mut self, drain_through_bucket: u64) -> Result<Vec<OffCpuEvent>> {
-        let counts_map = self
-            .ebpf
-            .map_mut("COUNTS")
-            .ok_or_else(|| anyhow::anyhow!("COUNTS map missing"))?;
-        let mut counts = AyaHashMap::<_, OffCpuKey, OffCpuValue>::try_from(counts_map)?;
+        let mut counts: AyaHashMap<_, OffCpuKey, OffCpuValue> =
+            self.program.get_map_mut("COUNTS")?;
         let keys: Vec<OffCpuKey> = counts.keys().flatten().collect();
         self.peak_counts_entries = self.peak_counts_entries.max(keys.len() as u64);
         let mut drained = Vec::new();
@@ -418,48 +437,6 @@ pub fn read_events(events_path: &Path) -> impl Iterator<Item = OffCpuEvent> {
         reader.as_mut()?.read_exact(&mut bytes).ok()?;
         Some(unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) })
     })
-}
-
-fn precondition_error(reason: String) -> PDError {
-    PDError::DependencyError(format!(
-        "eBPF profiling cannot run: {reason}; drop --profile-off-cpu to profile on-CPU only"
-    ))
-}
-
-fn load_program(
-    btf: aya::Btf,
-    stop_at_ns: u64,
-    bucket_ns: u64,
-    epoch_offset_ns: u64,
-) -> Result<aya::Ebpf> {
-    let mut ebpf = aya::EbpfLoader::new()
-        .btf(Some(&btf))
-        .override_global("target_tgid", &OFF_CPU_TARGET_TGID, true)
-        .override_global("min_block_ns", &OFF_CPU_MIN_BLOCK_NS, true)
-        .override_global("stop_at_ns", &stop_at_ns, true)
-        .override_global("bucket_ns", &bucket_ns, true)
-        .override_global("epoch_offset_ns", &epoch_offset_ns, true)
-        .load(OFF_CPU_BPF)?;
-
-    let prog: &mut BtfTracePoint = program(&mut ebpf, "aperf_off_cpu")?.try_into()?;
-    prog.load("sched_switch", &btf)?;
-    if let Err(e) = bpf_run_time::register(&mut ebpf, "off_cpu") {
-        debug!("Not counting the run time of off-CPU profiling: {e:#}");
-    }
-
-    Ok(ebpf)
-}
-
-fn attach_program(ebpf: &mut aya::Ebpf, run_data_dir: &Path) -> Result<BufWriter<fs::File>> {
-    let prog: &mut BtfTracePoint = program(ebpf, "aperf_off_cpu")?.try_into()?;
-    prog.attach()?;
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(events_file_path(run_data_dir))?;
-    Ok(BufWriter::new(file))
 }
 
 /// Splits one off-CPU stretch ending at `wake_epoch_ns` the way the kernel does: the buckets fully
