@@ -23,6 +23,9 @@ jobs:
         platform: [ARM, X86]
     runs-on:
       - codebuild-${{ github.event.repository.name }}-${{ matrix.platform }}-Runner-${{ github.run_id }}-${{ github.run_attempt }}
+    env:
+      # Source files left out of the coverage reports
+      COVERAGE_IGNORE: "/tests/|/rustlib/src/"
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@446798f8213ac2e75931c1b0769676d927801858 # v2.10.3
@@ -35,7 +38,11 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, llvm-tools-preview
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-llvm-cov
       - name: Install Node
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
@@ -80,8 +87,42 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Set perf_event_paranoid to 0
         run: echo 0 | sudo tee /proc/sys/kernel/perf_event_paranoid
-      - name: Run tests
-        run: cargo test --verbose -- --nocapture --color always
+      # On aarch64, also runs the tests with Hotline and merges their coverage.
+      # [hotline] tests will fail since it is not Graviton metal,
+      # but they are graceful and the test suite should pass
+      - name: Run tests with coverage
+        run: |
+          cargo llvm-cov --no-report --verbose -- --nocapture --color always
+          title="Test coverage ($(arch))"
+          if [ "$(arch)" = "aarch64" ]; then
+            cargo llvm-cov --no-report --features hotline --verbose -- --nocapture --color always
+            title="Test coverage ($(arch), with and without Hotline)"
+          fi
+          cargo llvm-cov report --ignore-filename-regex "$COVERAGE_IGNORE" --html
+          cargo llvm-cov report --ignore-filename-regex "$COVERAGE_IGNORE" --lcov --output-path target/llvm-cov/lcov.info
+          cargo llvm-cov report --ignore-filename-regex "$COVERAGE_IGNORE" --cobertura --output-path target/llvm-cov/cobertura.xml
+          summary=$(cargo llvm-cov report --ignore-filename-regex "$COVERAGE_IGNORE" --summary-only)
+          {
+            echo "### $title"
+            echo '```'
+            echo "$summary" | head -n 2
+            echo "$summary" | tail -n 1
+            echo '```'
+            echo '<details><summary>Coverage per file</summary>'
+            echo
+            echo '```'
+            echo "$summary"
+            echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload coverage report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-report-${{ matrix.platform }}
+          path: |
+            target/llvm-cov/html
+            target/llvm-cov/lcov.info
+            target/llvm-cov/cobertura.xml
       - name: Run clippy
         run: cargo clippy --all-targets
 
@@ -91,14 +132,12 @@ jobs:
           rustup target add $(arch)-unknown-linux-musl
           cargo build --release --target $(arch)-unknown-linux-musl
 
-      # Is not published, but ensures that Hotline can be built
-      # [hotline] tests will fail since it is not Graviton metal,
-      # but they are graceful and the test suite should pass
-      - name: Build and test dynamically linked artifacts
+      # Is not published, but ensures that Hotline can be built. Its tests run
+      # with coverage above.
+      - name: Build dynamically linked artifacts
         run: |
           if [ $(arch) = "aarch64" ]; then
             cargo clippy --all-targets --features hotline
-            cargo test --features hotline --verbose -- --nocapture --color always
           fi
 
       # Archive and upload artifacts
@@ -119,6 +158,57 @@ jobs:
         with:
           name: aarch64-release-artifacts
           path: artifacts.tar.gz
+
+  # Fails a pull request if less than CHANGED_LINES_MIN_COVERAGE percent of its
+  # changed lines are covered. A line counts as covered if the tests on either
+  # architecture ran it, since each runs code paths specific to its CPU.
+  Coverage:
+    name: Coverage of changed lines
+    needs: CI
+    if: ${{ github.event_name == 'pull_request' && github.event.action != 'closed' }}
+    runs-on: ubuntu-24.04
+    env:
+      CHANGED_LINES_MIN_COVERAGE: 95
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@446798f8213ac2e75931c1b0769676d927801858 # v2.10.3
+        with:
+          egress-policy: audit
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0 # To diff against the base branch
+      - name: Install Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Download coverage reports
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: coverage-report-*
+          path: coverage
+      - name: Check coverage of changed lines
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          pip install diff-cover==10.0.0
+          status=0
+          diff-cover coverage/coverage-report-ARM/cobertura.xml coverage/coverage-report-X86/cobertura.xml \
+            --compare-branch="origin/$BASE_REF" --fail-under="$CHANGED_LINES_MIN_COVERAGE" \
+            --markdown-report diff-coverage.md --html-report diff-coverage.html || status=$?
+          {
+            echo '### Coverage of changed lines (aarch64 and x86_64)'
+            sed -e '1d' -e 's/^## /#### /' diff-coverage.md
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: Upload report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: changed-lines-coverage-report
+          path: |
+            diff-coverage.md
+            diff-coverage.html
 
   # Build the RPM and DEB packages
   Packages:

@@ -20,7 +20,6 @@ use {
     crate::register_sub_process_pid,
     libc::{_exit, fork, geteuid, killpg, setpgid, waitpid, SIGTERM},
     log::{info, warn},
-    std::time::Instant,
     std::{
         ffi::CString,
         os::raw::{c_char, c_int},
