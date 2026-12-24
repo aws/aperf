@@ -17,13 +17,16 @@ use {crate::data::CollectData, crate::data_collection::InitParams};
 #[cfg(feature = "hotline")]
 use {
     crate::data::common::utils::get_sub_process_duration_seconds,
+    crate::data::common::PMU_DEVICES_DIR,
     crate::register_sub_process_pid,
+    crate::PDError,
     libc::{_exit, fork, geteuid, killpg, setpgid, waitpid, SIGTERM},
-    log::{info, warn},
+    log::info,
     std::{
         ffi::CString,
         os::raw::{c_char, c_int},
         panic,
+        path::Path,
     },
 };
 
@@ -33,63 +36,24 @@ extern "C" {
     fn deserialize_maps(argc: c_int, argv: *const *const i8) -> c_int;
 }
 
+/// Returns Hotline's unmet preconditions.
 #[cfg(feature = "hotline")]
-pub fn check_preconditions() -> Result<bool> {
-    let mut all_conditions_met = true;
+pub fn check_preconditions() -> Vec<&'static str> {
+    let mut unmet = Vec::new();
 
     // Check root privileges
     let euid = unsafe { geteuid() } == 0;
     if !euid {
-        warn!("Not running with root privileges. Please run with sudo.");
-        all_conditions_met = false;
+        unmet.push("not running as root (run with sudo)");
     }
 
-    // Check KPTI status
-    let cmdline = fs::read_to_string("/proc/cmdline")?;
-    let kpti_off = cmdline.contains("kpti=off");
-    if !kpti_off {
-        warn!("KPTI is not disabled. Add 'kpti=off' to GRUB_CMDLINE_LINUX_DEFAULT and reboot.");
-        all_conditions_met = false;
+    // Check for the SPE PMU, which exists only when SPE is usable: on a metal instance, with the
+    // SPE driver loaded, and with KPTI off
+    if !Path::new(PMU_DEVICES_DIR).join("arm_spe_0").exists() {
+        unmet.push("no ARM SPE PMU (arm_spe_0, see \"Building with Hotline\" in the README)");
     }
 
-    // Check kptr_restrict
-    let kptr_value = fs::read_to_string("/proc/sys/kernel/kptr_restrict")?
-        .trim()
-        .parse::<i32>()
-        .unwrap_or(-1);
-    if kptr_value != 0 {
-        warn!(
-            "kptr_restrict is not set to 0. Run: echo 0 | sudo tee /proc/sys/kernel/kptr_restrict"
-        );
-        all_conditions_met = false;
-    }
-
-    // Check perf_event_paranoid
-    let paranoid_value = fs::read_to_string("/proc/sys/kernel/perf_event_paranoid")?
-        .trim()
-        .parse::<i32>()
-        .unwrap_or(4);
-    if paranoid_value != -1 {
-        warn!("perf_event_paranoid is not set to -1. Run: echo -1 | sudo tee /proc/sys/kernel/perf_event_paranoid");
-        all_conditions_met = false;
-    }
-
-    // Check /proc/kallsyms readable
-    let kallsyms_readable = match fs::metadata("/proc/kallsyms") {
-        Ok(metadata) => metadata.permissions().readonly(),
-        Err(_) => false,
-    };
-    if !kallsyms_readable {
-        warn!("/proc/kallsyms is not readable. Run: sudo chmod +r /proc/kallsyms");
-        all_conditions_met = false;
-    }
-
-    if !all_conditions_met {
-        Ok(false)
-    } else {
-        info!("Starting hotline");
-        Ok(true)
-    }
+    unmet
 }
 
 pub mod hotline_reports {
@@ -142,19 +106,15 @@ impl HotlineRaw {
 impl CollectData for HotlineRaw {
     #[cfg(feature = "hotline")]
     fn prepare_data_collector(&mut self, init_params: &InitParams) -> Result<()> {
-        match check_preconditions() {
-            Ok(false) => {
-                warn!("Skipping Hotline.");
-                self.launched = false;
-                return Ok(());
-            }
-            Err(e) => {
-                warn!("Failed to check preconditions: {}", e);
-                self.launched = false;
-                return Ok(());
-            }
-            _ => {}
+        let unmet = check_preconditions();
+        if !unmet.is_empty() {
+            return Err(PDError::DependencyError(format!(
+                "Insufficient preconditions for Hotline: {}",
+                unmet.join("; ")
+            ))
+            .into());
         }
+        info!("Starting hotline");
 
         let args = vec![
             CString::new("hotline").unwrap(),
@@ -172,10 +132,10 @@ impl CollectData for HotlineRaw {
 
         unsafe {
             match fork() {
-                -1 => {
-                    eprintln!("Fork failed");
-                    Ok(()) // Return Ok even if fork fails
-                }
+                -1 => Err(PDError::DependencyError(
+                    "Failed to fork the Hotline process".to_string(),
+                )
+                .into()),
                 0 => {
                     // Child process
                     if setpgid(0, 0) == -1 {
@@ -273,6 +233,10 @@ impl CollectData for HotlineRaw {
         }
         Ok(())
     }
+
+    fn is_hotline() -> bool {
+        true
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -297,7 +261,12 @@ impl ProcessData for Hotline {
         let mut graph_data = GraphData::default();
 
         for config in REPORT_CONFIGS {
-            let csv_string = fs::read_to_string(report_params.run_data_dir.join(config.filename))?;
+            let Ok(csv_string) =
+                fs::read_to_string(report_params.run_data_dir.join(config.filename))
+            else {
+                // Leave out a table Hotline didn't write
+                continue;
+            };
             let table_html = csv_to_html::convert(&csv_string, &b',', &true);
 
             // Use relative path to CSS file

@@ -104,15 +104,10 @@ macro_rules! data {
         fn get_default_data_names() -> Vec<&'static str> {
             let mut default_data_names: Vec<&'static str> = Vec::new();
             $(
-                if !($data::is_perf_profile() || $data::is_java_profile()) {
+                if !($data::is_perf_profile() || $data::is_java_profile() || $data::is_hotline()) {
                     default_data_names.push(get_data_name_from_type::<$data>());
                 }
             )*
-
-            #[cfg(not(feature = "hotline"))]
-            default_data_names.retain(
-                |&data_name| data_name != get_data_name_from_type::<Hotline>()
-            );
 
             default_data_names
         }
@@ -164,14 +159,14 @@ macro_rules! data {
             pub fn is_profile(&self) -> bool {
                 match self {
                     $(
-                        Data::$data(_) => $data::is_perf_profile() || $data::is_java_profile(),
+                        Data::$data(_) => $data::is_perf_profile() || $data::is_java_profile() || $data::is_hotline(),
                     )*
                 }
             }
         }
 
         #[cfg(target_os = "linux")]
-        pub fn initialize_data_collection_engine(data_collection_engine: &mut DataCollectionEngine, data_names_to_collect: HashSet<String>, perf_profile_enabled: bool, java_profile_enabled: bool) {
+        pub fn initialize_data_collection_engine(data_collection_engine: &mut DataCollectionEngine, data_names_to_collect: HashSet<String>, perf_profile_enabled: bool, java_profile_enabled: bool, hotline_enabled: bool) {
             $(
                 let data_name = get_data_name_from_type::<$data>();
 
@@ -181,6 +176,10 @@ macro_rules! data {
                     }
                 } else if $data::is_java_profile() {
                     if java_profile_enabled {
+                        data_collection_engine.add_data_collector(data_name, Data::$data($data::new()));
+                    }
+                } else if $data::is_hotline() {
+                    if hotline_enabled {
                         data_collection_engine.add_data_collector(data_name, Data::$data($data::new()));
                     }
                 } else {
@@ -341,6 +340,10 @@ pub trait CollectData {
     }
 
     fn is_java_profile() -> bool {
+        false
+    }
+
+    fn is_hotline() -> bool {
         false
     }
 }

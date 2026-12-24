@@ -955,6 +955,7 @@ fn record_with_name(
         pmu_config: None,
         ungroup_pmu_events: false,
         pmu_cpus: None,
+        hotline: false,
         hotline_frequency: 1000,
         num_to_report: 5000,
     };

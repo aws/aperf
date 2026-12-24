@@ -84,7 +84,7 @@ The table below follows the report's navigation panel, which shows each data typ
 | **Profiling**             |                      |                                                                                                                                                              |
 | `perf_profile`            | Perf Profiling       | Performance profile data (enabled through the `--profile` option and the `perf` binary)                                                                      |
 | `java_profile`            | Java Profiling       | JVM profile data (enabled through the `--profile-java` option and the [async-profiler](https://github.com/async-profiler/async-profiler/tree/master) binary) |
-| `hotline`                 | Hotline              | Memory and branch predictor hot spot detection (needs to be [built with the Hotline feature](#building-with-hotline) and run on metal instance only)                                   |
+| `hotline`                 | Hotline              | Memory and branch predictor hot spot detection (enabled through the `--hotline` option; needs a [Hotline-enabled binary](#building-with-hotline) and a metal instance)                                   |
 | **APerf Execution**       |                      |                                                                                                                                                              |
 | `aperf_stats`             | APerf Stats          | Aperf and child processes' resource usages, including cpu and wall clock times.                                                                                |
 | `aperf_runlog`            | APerf Logs           | The log messages of APerf's execution                                                                                                                        |
@@ -154,6 +154,18 @@ Frequency for perf profiling in Hz.
 
 Profile JVMs using async-profiler. See [async-profiler documentation](./docs/PROFILINGS.md#async-profiler) for more details and usage.
 
+`--hotline` (For Hotline-enabled binary)
+
+Gather Hotline profiling data using ARM SPE. Requires root and a metal Graviton instance. Fails the recording if Hotline's preconditions aren't met. See [Building with Hotline](#building-with-hotline).
+
+`--hotline-frequency <FREQUENCY>` (For Hotline-enabled binary) [default: 1000]
+
+Hotline sampling frequency in Hz.
+
+`--num-to-report <NUM_TO_REPORT>` (For Hotline-enabled binary) [default: 5000]
+
+Maximum number of report entries to process for Hotline tables.
+
 `--pmu-config <PMU_CONFIG>` 
 
 Custom PMU config file to use.
@@ -165,14 +177,6 @@ Avoid creating a PMU counter group for each metric defined in the PMU config. Fo
 `--pmu-cpus <CPU>,<CPU RANGE>,...,<CPU>` [default: all online CPUs]
 
 Collect PMU counters only on the given CPUs, given as a comma separated list of single CPUs and inclusive ranges, e.g. `12,5,41-55,16-19,1`.
-
-`--hotline-sample-frequency <FREQUENCY>` (For Hotline-enabled binary) [default: 1000]
-
-Hotline sampling period in Hz.
-
-`--num-to-report <NUM_TO_REPORT>` [default: 5000]
-
-Maximum number of report entries to process for Hotline tables.
 
 -----
 
@@ -256,7 +260,7 @@ The server exposes 8 tools: `load_report`, `get_metrics`, `get_metric_values`, `
     
     # Install build tools
     # On Ubuntu:
-    sudo apt install -y build-essential clang libbpf-dev # or on Amazon Linux: sudo yum install kernel-devel clang libbpf-devel
+    sudo apt-get update && sudo apt install -y build-essential clang libbpf-dev # or on Amazon Linux: sudo yum install kernel-devel clang libbpf-devel
     ```
 
 3. Build APerf:
@@ -274,45 +278,39 @@ Hotline produces two categories of analysis:
 - **Memory latency hotspots** — identifies instructions with the highest memory access latency, broken down by execution, issue, and translation latency. A completion node view shows the cache hierarchy distribution (L1/L2/L3/DRAM) for each hot instruction, so you can see whether a load is bottlenecked on a specific cache level.
 - **Branch misprediction hotspots** — identifies instructions with the most branch samples and their misprediction rates.
 
-**Hotline can only be built and run on a baremetal Graviton instance.** For now, it is not released as a binary. To use the feature, please build from source following the below instructions:
+**Hotline can only be built and run on a baremetal Graviton instance.** For now, it is not released as a binary. To use the feature, please build from source following the below instructions.
 
-   **On Ubuntu 22.04:**
+Hotline must run as root (`sudo aperf record --hotline ...`) and needs the SPE PMU (`/sys/bus/event_source/devices/arm_spe_0`). On Amazon Linux 2 and Amazon Linux 2023, the SPE PMU is present by default on Graviton2 through Graviton5. On Ubuntu 24.04 and 26.04, it is present by default on Graviton4 and Graviton5. Otherwise:
+
+- **Ubuntu 22.04:** the SPE driver is in a separate package: `sudo apt-get update && sudo apt install -y linux-modules-extra-$(uname -r)` and `sudo modprobe arm_spe_pmu`.
+- **Ubuntu on Graviton2 and Graviton3:** Ubuntu's kernel enables KASLR, which turns on KPTI, which blocks SPE on these CPUs. Disable KPTI and reboot:
 
    ```bash
-   sudo apt-get update
-   sudo apt install -y build-essential
-   sudo apt install linux-modules-extra-$(uname -r)
-   # KPTI isolates kernel and user space page tables, but interferes with performance monitoring. Disable:
-   sudo nano /etc/default/grub  # Add/modify: GRUB_CMDLINE_LINUX_DEFAULT="kpti=off"
+   echo 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT kpti=off"' | sudo tee /etc/default/grub.d/99-kpti-off.cfg
    sudo update-grub
    sudo reboot
-   sudo modprobe arm_spe_pmu
-   sudo sh -c 'echo 0 > /proc/sys/kernel/kptr_restrict'
-   sudo sh -c 'echo -1 > /proc/sys/kernel/perf_event_paranoid'
-   sudo chmod +r /proc/kallsyms
-   sudo apt-get install libdw-dev libelf-dev libcapstone-dev zlib1g-dev liblzma-dev libbz2-dev libzstd-dev
    ```
 
-   **On Amazon Linux 2 / Amazon Linux 2023:**
+**Build dependencies on Ubuntu:**
 
-   ```bash
-   sudo yum install kernel-devel
-   # KPTI isolates kernel and user space page tables, but interferes with performance monitoring. Disable:
-   sudo nano /etc/default/grub  # Add/modify: GRUB_CMDLINE_LINUX_DEFAULT="kpti=off"
-   sudo grub2-mkconfig -o /boot/grub2/grub.cfg
-   sudo reboot
-   sudo sysctl -w kernel.perf_event_paranoid=-1
-   sudo sysctl -w kernel.kptr_restrict=0
-   sudo sysctl --system
-   sudo chmod +r /proc/kallsyms
-   sudo yum groupinstall "Development Tools" -y && sudo yum install -y elfutils-devel elfutils-libelf-devel capstone-devel zlib-devel xz-devel bzip2-devel libzstd-devel
-   ```
+```bash
+sudo apt-get update
+sudo apt install -y build-essential
+sudo apt-get install libdw-dev libelf-dev libcapstone-dev zlib1g-dev liblzma-dev libbz2-dev libzstd-dev
+```
 
-   **After completing the above steps, build the hotline-enabled binary:**
-   ```bash
-   cargo build --release --features hotline
-   cargo test --features hotline
-   ```
+**Build dependencies on Amazon Linux 2 / Amazon Linux 2023:**
+
+```bash
+sudo yum install kernel-devel
+sudo yum groupinstall "Development Tools" -y && sudo yum install -y elfutils-devel elfutils-libelf-devel capstone-devel zlib-devel xz-devel bzip2-devel libzstd-devel
+```
+
+**After completing the above steps, build the hotline-enabled binary:**
+```bash
+cargo build --release --features hotline
+cargo test --features hotline
+```
 
 ## Known APerf Issues
 
@@ -329,6 +327,7 @@ Hotline produces two categories of analysis:
 * Perf profiling (`--profile`) requires the Linux Perf tool to be installed first.
 * To collect Perf profile without `sudo` permissions, run `sudo sysctl -w kernel.perf_event_paranoid=-1` and `sudo sysctl -w kernel.kptr_restrict=0` first.
 * Java profiling (`--profile-java`) requires the [async-profiler](https://github.com/async-profiler/async-profiler/releases/latest) to be installed first.
+* Hotline profiling (`--hotline`) requires a Hotline-enabled binary, root, a metal Graviton instance, and the SPE PMU. See [Building with Hotline](#building-with-hotline) for the build and the per-OS setup steps.
 * To learn more about the usage, limiations, and concerns of the profiling options, refer to the [profiling document](./docs/PROFILINGS.md).
 
 ## Documentation
