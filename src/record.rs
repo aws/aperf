@@ -98,6 +98,21 @@ pub struct Record {
     )]
     pub profile_java: Option<String>,
 
+    #[cfg(feature = "hotline")]
+    /// Gather Hotline profiling data using ARM SPE.
+    #[clap(help_heading = "Profiling", long, value_parser)]
+    pub hotline: bool,
+
+    #[cfg(feature = "hotline")]
+    /// SPE sampling frequency, defaulted to 1kHz on Grv4.
+    #[clap(help_heading = "Profiling", long, value_parser, default_value_t = 1000)]
+    pub hotline_frequency: u32,
+
+    #[cfg(feature = "hotline")]
+    /// Maximum number of report entries to process for Hotline tables
+    #[clap(help_heading = "Profiling", long, value_parser, default_value_t = 5000)]
+    pub num_to_report: u32,
+
     /// Save all profile events in the output file.
     #[clap(help_heading = "Profiling", long, value_parser, hide = true)]
     pub save_profile_events: bool,
@@ -126,26 +141,6 @@ pub struct Record {
         verbatim_doc_comment
     )]
     pub pmu_cpus: Option<String>,
-
-    #[cfg(feature = "hotline")]
-    /// SPE sampling frequency, defaulted to 1kHz on Grv4.
-    #[clap(
-        help_heading = "Hotline Options",
-        long,
-        value_parser,
-        default_value_t = 1000
-    )]
-    pub hotline_frequency: u32,
-
-    #[cfg(feature = "hotline")]
-    /// Maximum number of report entries to process for Hotline tables
-    #[clap(
-        help_heading = "Hotline Options",
-        long,
-        value_parser,
-        default_value_t = 5000
-    )]
-    pub num_to_report: u32,
 }
 
 pub fn record(record: &Record, tmp_dir: &Path, runlog: &Path) -> Result<()> {
@@ -243,8 +238,10 @@ pub fn record(record: &Record, tmp_dir: &Path, runlog: &Path) -> Result<()> {
 
     #[cfg(feature = "hotline")]
     {
-        init_params.hotline_frequency = record.hotline_frequency;
-        init_params.num_to_report = record.num_to_report;
+        if record.hotline {
+            init_params.hotline_frequency = record.hotline_frequency;
+            init_params.num_to_report = record.num_to_report;
+        }
     }
 
     match &record.profile_java {
@@ -273,6 +270,11 @@ pub fn record(record: &Record, tmp_dir: &Path, runlog: &Path) -> Result<()> {
 
     let mut data_collection_engine = DataCollectionEngine::new(init_params);
 
+    #[cfg(feature = "hotline")]
+    let hotline_enabled = record.hotline;
+    #[cfg(not(feature = "hotline"))]
+    let hotline_enabled = false;
+
     data::initialize_data_collection_engine(
         &mut data_collection_engine,
         get_data_names_to_collect(&record.collect_only, &record.dont_collect),
@@ -281,6 +283,7 @@ pub fn record(record: &Record, tmp_dir: &Path, runlog: &Path) -> Result<()> {
             .profile_java
             .as_ref()
             .map_or(false, |j| !j.is_empty()),
+        hotline_enabled,
     );
 
     info!("Starting Data collection...");

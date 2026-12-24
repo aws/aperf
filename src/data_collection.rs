@@ -60,7 +60,7 @@ impl DataCollectionEngine {
 
         // Prepare non-profile collectors first (e.g. perf_stat which can take significant
         // time on large machines), then profile collectors that launch subprocesses
-        // (perf_profile, java_profile) so they start as close to collect_data_serial as
+        // (perf_profile, java_profile, hotline) so they start as close to collect_data_serial as
         // possible and stay in sync with the collection period.
         for is_profile_pass in [false, true] {
             for (data_name, data_collector) in self.data_collectors.iter_mut() {
