@@ -44,7 +44,7 @@ impl OnCpuProfiler {
         // longer copies binaries to ~/.debug, which significantly reduces finish stage time.
         let build_id_mmap = supports_build_id_mmap();
         if build_id_mmap {
-            args.push("--buildid-mmap");
+            args.extend(["--buildid-mmap", "--no-buildid-cache"]);
         }
 
         args.extend(["--", "sleep", &duration_s]);
