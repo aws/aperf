@@ -5,18 +5,20 @@ use crate::profiling::perf::{
     clock_ns, PerfSample, PERF_CONTEXT_MAX, PERF_CONTEXT_USER, PERF_RECORD_MISC_FORK_EXEC,
 };
 use crate::profiling::symbols::symbol_resolver::SymbolResolver;
-use crate::profiling::symbols::Symbol;
-use crate::profiling::{Profiler, ThreadState};
+use crate::profiling::{FrameType, Profiler, ThreadState};
 use linux_perf_data::{PerfFile, PerfFileReader, PerfFileRecord};
 use linux_perf_event_reader::{EventRecord, Mmap2FileId, RawData, SampleRecord};
 use log::{debug, error, warn};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::env;
 use std::ffi::CStr;
 use std::fs::File;
+use std::hash::BuildHasher;
 use std::io::{BufReader, BufWriter, Write};
 use std::iter::Peekable;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Instant;
 
 /// The cpu Profiler's inputs.
@@ -33,6 +35,126 @@ pub struct OffCpuInputs<'a> {
     pub capture: &'a OffCpuCapture,
 }
 
+/// This helper struct caches the leaf node id returned by Profiler::insert_stack, and uses
+/// it to avoid repetitively symbolicating the same stack, through Profiler::add_leaf_samples.
+struct CachedProfiler {
+    profile_type: &'static str,
+    profiler: Profiler,
+    events_file: Option<BufWriter<File>>,
+    // pid -> each process' cache.
+    leaf_node_ids_cache: foldhash::HashMap<i32, foldhash::HashMap<u64, u32>>,
+    cache_size: usize,
+    hasher: foldhash::quality::RandomState,
+    cache_enabled: bool,
+}
+
+impl CachedProfiler {
+    const MAX_CACHE_SIZE: usize = 1_000_000;
+
+    fn new(
+        profile_type: &'static str,
+        profiler: Profiler,
+        events_output_path: Option<&Path>,
+    ) -> Self {
+        let events_file = events_output_path.and_then(|path| match File::create(path) {
+            Ok(file) => Some(BufWriter::new(file)),
+            Err(_) => {
+                warn!(
+                    "Failed to create file {} to save the {profile_type} events",
+                    path.display()
+                );
+                None
+            }
+        });
+        // The events file needs every sample's frames, so we cannot cache and only reuse leaf node id.
+        let cache_enabled = events_file.is_none();
+
+        CachedProfiler {
+            profile_type,
+            profiler,
+            events_file,
+            leaf_node_ids_cache: foldhash::HashMap::default(),
+            cache_size: 0,
+            hasher: foldhash::quality::RandomState::default(),
+            cache_enabled,
+        }
+    }
+
+    fn add_perf_sample(&mut self, sample: PerfSample, symbol_resolver: &mut SymbolResolver) {
+        let key = self
+            .hasher
+            .hash_one((&sample.thread_name, &sample.call_chain));
+
+        if self.cache_enabled {
+            let stacks = self.leaf_node_ids_cache.get(&sample.pid);
+            if let Some(&leaf_node) = stacks.and_then(|stacks| stacks.get(&key)) {
+                self.profiler.add_leaf_samples(
+                    self.profile_type,
+                    ThreadState::None,
+                    leaf_node,
+                    &sample.samples,
+                );
+                return;
+            }
+        }
+
+        let mut call_chain: Vec<Rc<str>> = sample
+            .call_chain
+            .iter()
+            .map(|&addr| symbol_resolver.resolve(sample.pid, addr))
+            .collect();
+        if self.profile_type == "off_cpu" {
+            call_chain = strip_probe_frames(call_chain);
+        }
+
+        // Following Perf, every stack is rooted at the sampled thread's name.
+        call_chain.push(sample.thread_name.replace(' ', "_").into());
+        // Perf sample's call chain is from leaf to root, so reverse the frames.
+        call_chain.reverse();
+
+        if let Some(file) = self.events_file.as_mut() {
+            let frames = call_chain.join(";");
+            for (time_ms, count) in &sample.samples {
+                // A Perf sample's count is always 1, so its lines leave it out.
+                let _ = if self.profile_type == "off_cpu" {
+                    writeln!(file, "{}|{}|{}|{}", time_ms, sample.pid, count, frames)
+                } else {
+                    writeln!(file, "{}|{}|{}", time_ms, sample.pid, frames)
+                };
+            }
+        }
+
+        let leaf_node_id = self.profiler.insert_stack(
+            self.profile_type,
+            ThreadState::None,
+            &call_chain,
+            &sample.samples,
+        );
+
+        if self.cache_enabled {
+            if self.cache_size >= Self::MAX_CACHE_SIZE {
+                self.leaf_node_ids_cache.clear();
+                self.cache_size = 0;
+            }
+            self.leaf_node_ids_cache
+                .entry(sample.pid)
+                .or_default()
+                .insert(key, leaf_node_id);
+            self.cache_size += 1;
+        }
+    }
+
+    fn clear_cache(&mut self, pid: i32) {
+        // If Kernel symbolication changes, all PIDs can be affected.
+        if pid == -1 {
+            self.leaf_node_ids_cache.clear();
+            self.cache_size = 0;
+        } else if let Some(stacks) = self.leaf_node_ids_cache.remove(&pid) {
+            self.cache_size -= stacks.len();
+        }
+    }
+}
+
 /// Parse the raw Perf profile once and build both the cpu and (when off-CPU events are present)
 /// the off_cpu Profilers in a single chronological pass, interleaving the off-CPU events into the
 /// perf.data walk so each resolves against the resolver state at its own timestamp.
@@ -45,96 +167,36 @@ pub fn build_profiling_data(
 
     let perf_parse_start_time = Instant::now();
 
-    let mut cpu_profiler = Profiler::new(on_cpu.start_time_ms, init_params);
-    let mut off_cpu_profiler = off_cpu.as_ref().map(|off_cpu| {
-        Profiler::new_with_block_width(
-            off_cpu.capture.start_time_ms,
-            off_cpu.capture.block_width_ms,
-        )
-    });
-    let mut cpu_output_file = open_events_file(on_cpu.events_output_path, "Perf");
-    let mut off_cpu_output_file = open_events_file(
+    let mut cached_cpu_profiler = CachedProfiler::new(
+        "cpu",
+        Profiler::new(on_cpu.start_time_ms, init_params),
+        on_cpu.events_output_path,
+    );
+    let mut cached_off_cpu_profiler = CachedProfiler::new(
+        "off_cpu",
+        match &off_cpu {
+            Some(off_cpu) => Profiler::new_with_block_width(
+                off_cpu.capture.start_time_ms,
+                off_cpu.capture.block_width_ms,
+            ),
+            // Create a dummy one if off_cpu was not enabled. It'll be ignored anyway.
+            None => Profiler::new(on_cpu.start_time_ms, init_params),
+        },
         off_cpu
             .as_ref()
             .and_then(|off_cpu| off_cpu.events_output_path),
-        "off-CPU",
-    );
-    let mut off_cpu_count: usize = 0;
-
-    let handle_parsed_sample = |sample: PerfSample| {
-        let (ts_ms, pid, samples, frames) = fold_sample(sample);
-        if let Some(file) = cpu_output_file.as_mut() {
-            let _ = writeln!(file, "{}|{}|{}", ts_ms, pid, frames.join(";"));
-        }
-        cpu_profiler.insert_stack("cpu", ts_ms, ThreadState::None, &frames, samples);
-    };
-
-    let handle_resolved_off_cpu = |mut sample: PerfSample| {
-        off_cpu_count += 1;
-        let splits = std::mem::take(&mut sample.splits);
-        let (ts_ms, pid, samples, frames) = fold_sample(sample);
-        if let Some(file) = off_cpu_output_file.as_mut() {
-            let _ = writeln!(file, "{}|{}|{}|{}", ts_ms, pid, samples, frames.join(";"));
-        }
-        if let Some(off_cpu_profiler) = off_cpu_profiler.as_mut() {
-            off_cpu_profiler.insert_stack_batch("off_cpu", ThreadState::None, &frames, &splits);
-        }
-    };
-
-    let num_parsed_samples = parse_perf_data(
-        on_cpu.raw_data_path,
-        handle_parsed_sample,
-        off_cpu.as_ref(),
-        handle_resolved_off_cpu,
     );
 
-    debug!(
-        "Finished parsing {num_parsed_samples} Perf samples in {:?}",
-        perf_parse_start_time.elapsed()
-    );
-
-    let mut profiling_data = ProfilingData::default();
-    cpu_profiler.finish_build();
-    profiling_data
-        .profilers
-        .insert(String::from("cpu"), cpu_profiler);
-    if let Some(mut off_cpu_profiler) = off_cpu_profiler {
-        if off_cpu_count > 0 {
-            off_cpu_profiler.finish_build();
-            profiling_data
-                .profilers
-                .insert(String::from("off_cpu"), off_cpu_profiler);
-        }
+    macro_rules! clear_cache {
+        ($pid:expr) => {{
+            cached_cpu_profiler.clear_cache($pid);
+            cached_off_cpu_profiler.clear_cache($pid);
+        }};
     }
-    profiling_data
-}
 
-fn open_events_file(events_output_path: Option<&Path>, label: &str) -> Option<BufWriter<File>> {
-    let events_output_path = events_output_path?;
-    match File::create(events_output_path) {
-        Ok(file) => Some(BufWriter::new(file)),
-        Err(_) => {
-            warn!(
-                "Failed to create file {} to save the {label} events",
-                events_output_path.display()
-            );
-            None
-        }
-    }
-}
-
-/// Parse every record in the raw Perf profile and pass every parsed sample to
-/// on_parsed_sample.
-/// Off-CPU events (empty for on-CPU-only parses) are interleaved in time order: each is resolved
-/// against the resolver state at its own timestamp and passed to `on_resolved_off_cpu`. The off-CPU
-/// flush only reads the resolver, so the cpu samples are unaffected.
-fn parse_perf_data(
-    perf_data_path: &Path,
-    mut on_parsed_sample: impl FnMut(PerfSample),
-    off_cpu: Option<&OffCpuInputs>,
-    mut on_resolved_off_cpu: impl FnMut(PerfSample),
-) -> usize {
-    let mut num_processed_samples: usize = 0;
+    let perf_data_path = on_cpu.raw_data_path;
+    let mut num_on_cpu_samples: usize = 0;
+    let mut num_off_cpu_samples: usize = 0;
     let mut num_record_parsing_errors: usize = 0;
 
     let perf_data_file = match File::open(perf_data_path) {
@@ -144,7 +206,7 @@ fn parse_perf_data(
                 "Failed to open raw Perf data file at {}: {e}",
                 perf_data_path.display()
             );
-            return num_processed_samples;
+            return ProfilingData::default();
         }
     };
     // Read an 1MB chunk at a time - the raw perf data typically has a size of several MB to ~500MB.
@@ -160,7 +222,7 @@ fn parse_perf_data(
                 "Failed to parse raw Perf data file at {}: {e}",
                 perf_data_path.display()
             );
-            return num_processed_samples;
+            return ProfilingData::default();
         }
     };
 
@@ -190,7 +252,7 @@ fn parse_perf_data(
     // Off-CPU events are written in switch_in_ns order, so stream them and flush each into the
     // walk once the record cursor reaches its timestamp.
     let mut off_cpu_events = off_cpu
-        .into_iter()
+        .iter()
         .flat_map(|off_cpu| off_cpu::read_events(off_cpu.raw_data_path))
         .peekable();
     let mut cur_on_cpu_mono_ns: u64 = 0;
@@ -202,7 +264,7 @@ fn parse_perf_data(
             Err(e) => {
                 // An error cannot be recovered from by skipping ahead.
                 error!(
-                    "Stopped parsing the raw Perf profile after {num_processed_samples} samples: {e}",
+                    "Stopped parsing the raw Perf profile after {num_on_cpu_samples} samples: {e}",
                 );
                 break;
             }
@@ -212,13 +274,13 @@ fn parse_perf_data(
                 if let Some(timestamp) = record.timestamp() {
                     cur_on_cpu_mono_ns = timestamp;
                 }
-                flush_off_cpu_events(
-                    &mut off_cpu_events,
-                    cur_on_cpu_mono_ns,
-                    &mut symbol_resolver,
-                    off_cpu,
-                    &mut on_resolved_off_cpu,
-                );
+
+                for sample in
+                    flush_off_cpu_events(&mut off_cpu_events, cur_on_cpu_mono_ns, off_cpu.as_ref())
+                {
+                    num_off_cpu_samples += 1;
+                    cached_off_cpu_profiler.add_perf_sample(sample, &mut symbol_resolver);
+                }
 
                 let parsed_record = match record.parse() {
                     Ok(parsed_record) => parsed_record,
@@ -237,6 +299,7 @@ fn parse_perf_data(
                             mmap.page_offset,
                             rawdata_to_string(&mmap.path),
                         );
+                        clear_cache!(mmap.pid);
                     }
                     EventRecord::Mmap2(mmap2) => {
                         let path = rawdata_to_string(&mmap2.path);
@@ -251,10 +314,12 @@ fn parse_perf_data(
                             mmap2.page_offset,
                             path,
                         );
+                        clear_cache!(mmap2.pid);
                     }
                     EventRecord::Comm(comm) => {
                         if comm.is_execve {
                             symbol_resolver.handle_exec(comm.pid);
+                            clear_cache!(comm.pid);
                         }
                         thread_names.insert(comm.tid, rawdata_to_string(&comm.name));
                     }
@@ -267,6 +332,7 @@ fn parse_perf_data(
                         if fork.ppid != fork.pid && (record.misc & PERF_RECORD_MISC_FORK_EXEC) == 0
                         {
                             symbol_resolver.handle_forked_process_mmap(fork.ppid, fork.pid);
+                            clear_cache!(fork.pid);
                         }
                     }
                     EventRecord::Sample(sample_record) => {
@@ -276,17 +342,19 @@ fn parse_perf_data(
                         if attr_index != 0 {
                             continue;
                         }
-                        if let Some(mut perf_sample) =
-                            handle_sample_event(&sample_record, &thread_names, &mut symbol_resolver)
-                        {
-                            perf_sample.timestamp =
-                                perf_sample.timestamp.saturating_add_signed(epoch_offset_ns);
-                            num_processed_samples += 1;
-                            on_parsed_sample(perf_sample);
+                        if let Some(perf_sample) = handle_sample_event(
+                            &sample_record,
+                            &thread_names,
+                            &mut symbol_resolver,
+                            epoch_offset_ns,
+                        ) {
+                            num_on_cpu_samples += 1;
+                            cached_cpu_profiler.add_perf_sample(perf_sample, &mut symbol_resolver);
                         }
                     }
-                    EventRecord::ContextSwitch(_) => {
-                        // Not used for now, but it can be useful for off-CPU profiling in the future.
+                    EventRecord::Exit(exit) if exit.pid == exit.tid => {
+                        symbol_resolver.handle_exit(exit.pid);
+                        clear_cache!(exit.pid);
                     }
                     _ => {}
                 };
@@ -296,35 +364,58 @@ fn parse_perf_data(
     }
 
     // Flush any off-CPU events that outlast the last perf record against the final resolver state.
-    flush_off_cpu_events(
-        &mut off_cpu_events,
-        u64::MAX,
-        &mut symbol_resolver,
-        off_cpu,
-        &mut on_resolved_off_cpu,
-    );
+    for sample in flush_off_cpu_events(&mut off_cpu_events, u64::MAX, off_cpu.as_ref()) {
+        num_off_cpu_samples += 1;
+        cached_off_cpu_profiler.add_perf_sample(sample, &mut symbol_resolver);
+    }
 
     debug!("Number of Perf profile parsing errors: {num_record_parsing_errors}");
 
-    num_processed_samples
+    if num_off_cpu_samples > 0 {
+        debug!(
+            "Finished parsing {num_on_cpu_samples} Perf samples and {num_off_cpu_samples} off-CPU samples in {:?}",
+            perf_parse_start_time.elapsed()
+        );
+    } else {
+        debug!(
+            "Finished parsing {num_on_cpu_samples} Perf samples in {:?}",
+            perf_parse_start_time.elapsed()
+        );
+    }
+
+    let mut profiling_data = ProfilingData::default();
+
+    let mut cpu_profiler = cached_cpu_profiler.profiler;
+    cpu_profiler.finish_build();
+    profiling_data
+        .profilers
+        .insert(String::from("cpu"), cpu_profiler);
+
+    if num_off_cpu_samples > 0 {
+        let mut off_cpu_profiler = cached_off_cpu_profiler.profiler;
+        off_cpu_profiler.finish_build();
+        profiling_data
+            .profilers
+            .insert(String::from("off_cpu"), off_cpu_profiler);
+    }
+
+    profiling_data
 }
 
-/// Symbolize and emit every pending off-CPU event whose timestamp is before `cur_on_cpu_mono_ns`,
-/// converting its CLOCK_MONOTONIC time to epoch with the offset the kernel bucketed on, so each
-/// lands in its bucket's block.
+/// Collect every pending off-CPU event whose timestamp is before `cur_on_cpu_mono_ns`, converting
+/// its CLOCK_MONOTONIC time to epoch with the offset the kernel bucketed on, so each lands in its
+/// bucket's block. Its call chain is the Kernel stack and then the user stack.
 fn flush_off_cpu_events(
     off_cpu_events: &mut Peekable<impl Iterator<Item = OffCpuEvent>>,
     cur_on_cpu_mono_ns: u64,
-    symbol_resolver: &mut SymbolResolver,
     off_cpu: Option<&OffCpuInputs>,
-    on_resolved_off_cpu: &mut impl FnMut(PerfSample),
-) {
+) -> Vec<PerfSample<'static>> {
     let Some(OffCpuInputs { capture, .. }) = off_cpu else {
-        return;
+        return Vec::new();
     };
     // `dedup_leaf` drops the arm64 duplicate kernel leaf.
-    let mut resolve_stack =
-        |stacks: &HashMap<u32, Vec<u64>>, id: i64, pid: i32, dedup_leaf: bool| -> Vec<Symbol> {
+    let stack_addresses =
+        |stacks: &HashMap<u32, Vec<u64>>, id: i64, dedup_leaf: bool| -> Vec<u64> {
             let ips: &[u64] = if id < 0 {
                 &[]
             } else {
@@ -338,38 +429,34 @@ fn flush_off_cpu_events(
             } else {
                 ips
             };
-            ips.iter()
-                .map(|&ip| symbol_resolver.resolve(pid, ip))
-                .collect()
+            ips.to_vec()
         };
+
+    let mut perf_samples = Vec::new();
     while off_cpu_events
         .peek()
         .is_some_and(|event| event.value.switch_in_ns < cur_on_cpu_mono_ns)
     {
         let event = off_cpu_events.next().unwrap();
         let pid = event.key.pid as i32;
-        let user = resolve_stack(&capture.ustacks, event.key.ustack_id, pid, false);
-        let kernel = strip_probe_frames(resolve_stack(
-            &capture.kstacks,
-            event.key.kstack_id,
-            pid,
-            true,
-        ));
+        let user = stack_addresses(&capture.ustacks, event.key.ustack_id, false);
+        let kernel = stack_addresses(&capture.kstacks, event.key.kstack_id, true);
+
         let mut call_chain = kernel;
         call_chain.extend(user);
-        let splits = spread_off_cpu(&event, capture.block_width_ms);
-        on_resolved_off_cpu(PerfSample {
+
+        perf_samples.push(PerfSample {
             pid,
-            timestamp: event.value.switch_in_ns + capture.epoch_offset_ns,
             thread_name: CStr::from_bytes_until_nul(&event.key.comm)
                 .unwrap_or_default()
                 .to_string_lossy()
-                .into_owned(),
+                .into_owned()
+                .into(),
             call_chain,
-            samples: splits.iter().map(|&(_, block_us)| block_us).sum(),
-            splits,
+            samples: spread_off_cpu(&event, capture.block_width_ms),
         });
     }
+    perf_samples
 }
 
 /// Splits an off-CPU event's microseconds over the blocks its stretches touched: the first block
@@ -378,19 +465,19 @@ fn flush_off_cpu_events(
 fn spread_off_cpu(event: &OffCpuEvent, block_width_ms: u64) -> Vec<(i64, u64)> {
     let (key, value) = (&event.key, &event.value);
     let block_ms = |bucket: u64| (bucket * block_width_ms) as i64;
-    let mut splits = Vec::new();
+    let mut samples = Vec::new();
     if value.head_ns > 0 {
         let mid_buckets = key.mid_buckets as u64;
         let first_bucket = key.bucket - mid_buckets - 1;
-        splits.push((block_ms(first_bucket), value.head_ns / 1000));
+        samples.push((block_ms(first_bucket), value.head_ns / 1000));
         if let Some(middle_ns) = value.mid_ns.checked_div(mid_buckets) {
-            splits.extend(
+            samples.extend(
                 (first_bucket + 1..key.bucket).map(|bucket| (block_ms(bucket), middle_ns / 1000)),
             );
         }
     }
-    splits.push((block_ms(key.bucket), value.tail_ns / 1000));
-    splits
+    samples.push((block_ms(key.bucket), value.tail_ns / 1000));
+    samples
 }
 
 /// The offset that converts a sample's CLOCK_MONOTONIC timestamp (perf record -k 1) into epoch
@@ -405,13 +492,14 @@ fn monotonic_to_epoch_offset_ns(perf_file: &PerfFile) -> i64 {
     clock_ns(libc::CLOCK_REALTIME) as i64 - clock_ns(libc::CLOCK_MONOTONIC) as i64
 }
 
-/// Handle a Perf sample event by symbolicating every frame in the call chain and performing
-/// leaf frame recovery if needed to.
-fn handle_sample_event(
+/// Handle a Perf sample event by collecting the instruction addresses of its call chain and
+/// performing leaf frame recovery if needed to.
+fn handle_sample_event<'a>(
     sample_record: &SampleRecord,
-    thread_names: &HashMap<i32, String>,
+    thread_names: &'a HashMap<i32, String>,
     symbol_resolver: &mut SymbolResolver,
-) -> Option<PerfSample> {
+    epoch_offset_ns: i64,
+) -> Option<PerfSample<'a>> {
     let pid = match sample_record.pid {
         Some(pid) => pid,
         None => return None,
@@ -431,7 +519,6 @@ fn handle_sample_event(
 
     let mut leaf_frame_idx: Option<usize> = None;
     let mut frame_addresses: Vec<u64> = Vec::new();
-    let mut resolved_call_chain: Vec<Symbol> = Vec::new();
 
     // Refer to add_callchain_ip in
     // https://github.com/torvalds/linux/blob/master/tools/perf/util/machine.c
@@ -449,21 +536,19 @@ fn handle_sample_event(
         if frame_addr >= PERF_CONTEXT_MAX {
             continue;
         }
-        resolved_call_chain.push(symbol_resolver.resolve(pid, frame_addr));
         frame_addresses.push(frame_addr);
     }
 
+    let time_ms = (timestamp.saturating_add_signed(epoch_offset_ns) / 1_000_000) as i64;
     let mut perf_sample = PerfSample {
         pid,
-        timestamp,
         thread_name: thread_names
             .get(&tid)
-            .cloned()
+            .map(|thread_name| Cow::Borrowed(thread_name.as_str()))
             // Perf's placeholder for a thread that was never named.
-            .unwrap_or_else(|| format!(":{tid}")),
-        call_chain: resolved_call_chain,
-        samples: 1,
-        splits: Vec::new(),
+            .unwrap_or_else(|| Cow::Owned(format!(":{tid}"))),
+        call_chain: frame_addresses,
+        samples: vec![(time_ms, 1)],
     };
 
     // On ARM, the caller of the leaf frame might not be in the call chain, due
@@ -485,21 +570,20 @@ fn handle_sample_event(
 
         // Perf only attempts this when there is at least a second userspace frame.
         let leaf_frame_idx = match leaf_frame_idx {
-            Some(idx) if idx + 1 < frame_addresses.len() => idx,
+            Some(idx) if idx + 1 < perf_sample.call_chain.len() => idx,
             _ => return Some(perf_sample),
         };
-        let leaf_addr = frame_addresses[leaf_frame_idx];
-        let existing_caller_addr = frame_addresses[leaf_frame_idx + 1];
+        let leaf_addr = perf_sample.call_chain[leaf_frame_idx];
+        let existing_caller_addr = perf_sample.call_chain[leaf_frame_idx + 1];
 
         if let Some(leaf_caller_addr) =
             symbol_resolver.recover_leaf_frame_caller(pid, leaf_addr, lr.unwrap(), fp, sp)
         {
             // Match perf's check: if (leaf_frame_caller && leaf_frame_caller != ip)
             if leaf_caller_addr != 0 && leaf_caller_addr != existing_caller_addr {
-                perf_sample.call_chain.insert(
-                    leaf_frame_idx + 1,
-                    symbol_resolver.resolve(pid, leaf_caller_addr),
-                );
+                perf_sample
+                    .call_chain
+                    .insert(leaf_frame_idx + 1, leaf_caller_addr);
             }
         }
     }
@@ -518,55 +602,42 @@ fn rawdata_to_string(raw: &RawData) -> String {
     String::from_utf8_lossy(&bytes[..end]).to_string()
 }
 
-/// Fold a sample into its root-to-leaf frame strings (rooted at the thread name) plus its
-/// timestamp (ms), pid, and weight.
-fn fold_sample(sample: PerfSample) -> (i64, i32, u64, Vec<String>) {
-    // Following Perf, every stack is rooted at the sampled thread's name.
-    let frames = std::iter::once(sample.thread_name.replace(' ', "_"))
-        .chain(
-            // Perf sample's call chain is from leaf to root, so reverse the frames.
-            sample
-                .call_chain
-                .into_iter()
-                .rev()
-                .map(|symbol| symbol.into_frame_string()),
-        )
-        .collect();
-    (
-        (sample.timestamp / 1_000_000) as i64,
-        sample.pid,
-        sample.samples,
-        frames,
-    )
-}
-
 /// The probe fires from `__schedule`, so drop every kernel frame leaf-ward of it, and `__schedule`
-/// and its `schedule` caller too, so the leaf is the call that blocked. The probe is unloaded
-/// before kallsyms is read, so its own frame can't be matched by name.
-fn strip_probe_frames(mut kernel_leaf_first: Vec<Symbol>) -> Vec<Symbol> {
+/// and its `schedule` caller too, so the leaf is the call that blocked.
+fn strip_probe_frames(mut call_chain: Vec<Rc<str>>) -> Vec<Rc<str>> {
     const ANCHOR_WINDOW: usize = 8;
-    let strip = kernel_leaf_first
+
+    // The off-CPU call chain starts with the Kernel stack, so a user frame ends it.
+    fn kernel_name(frame: &Rc<str>) -> Option<&str> {
+        frame.strip_suffix(FrameType::Kernel.literal_suffix())
+    }
+
+    let strip = call_chain
         .iter()
+        .map_while(kernel_name)
         .take(ANCHOR_WINDOW)
-        .position(|symbol| symbol.name == "__schedule" || symbol.name.starts_with("__schedule."))
+        .position(|name| name == "__schedule" || name.starts_with("__schedule."))
         .map(|anchor| {
-            let caller_is_schedule = kernel_leaf_first
+            let caller_is_schedule = call_chain
                 .get(anchor + 1)
-                .is_some_and(|symbol| symbol.name == "schedule");
+                .and_then(kernel_name)
+                .is_some_and(|name| name == "schedule");
             anchor + 1 + usize::from(caller_is_schedule)
         })
         .unwrap_or_else(|| {
-            kernel_leaf_first
+            call_chain
                 .iter()
-                .take_while(|symbol| {
-                    symbol.name.starts_with("bpf_prog")
-                        || symbol.name.starts_with("bpf_trace_run")
-                        || symbol.name.starts_with("__bpf_trace_")
+                .map_while(kernel_name)
+                .take_while(|name| {
+                    name.starts_with("bpf_prog")
+                        || name.starts_with("bpf_trace_run")
+                        || name.starts_with("__bpf_trace_")
                 })
                 .count()
         });
-    kernel_leaf_first.drain(..strip);
-    kernel_leaf_first
+    call_chain.drain(..strip);
+
+    call_chain
 }
 
 #[cfg(test)]
@@ -593,44 +664,53 @@ mod tests {
         }
     }
 
+    fn frames(symbols: Vec<Symbol>) -> Vec<Rc<str>> {
+        symbols
+            .into_iter()
+            .map(|symbol| symbol.into_frame_string().into())
+            .collect()
+    }
+
+    fn frames_of<const N: usize>(names: [&str; N]) -> Vec<Rc<str>> {
+        names.into_iter().map(Rc::from).collect()
+    }
+
     #[test]
-    fn test_off_cpu_fold_order_suffix_and_unknown() {
-        // Off-CPU call chain is kernel-leaf-first then user-leaf-first.
-        let call_chain = vec![
-            sym("__schedule", FrameType::Kernel),
-            unknown(FrameType::Kernel),
-            sym("el0_svc", FrameType::Kernel),
-            sym("nanosleep", FrameType::Native),
-            sym("main", FrameType::Native),
-        ];
-        let (_, _, samples, frames) = fold_sample(PerfSample {
-            pid: 0,
-            timestamp: 0,
-            thread_name: "blocker".to_string(),
+    fn test_cached_profiler_folds_frames() {
+        // A default resolver takes every address as a Kernel address
+        let mut symbol_resolver = SymbolResolver::default();
+        symbol_resolver.add_mmap(-1, 0x1000, 0x1000, 0, "/missing/leaf.ko".to_string());
+        symbol_resolver.add_mmap(-1, 0x2000, 0x1000, 0, "/missing/main.ko".to_string());
+        let events_file = tempfile::NamedTempFile::new().unwrap();
+        let profiler = Profiler::new_with_block_width(0, 1000);
+        let mut cached_profiler = CachedProfiler::new("cpu", profiler, Some(events_file.path()));
+        let sample = |thread_name, call_chain| PerfSample {
+            pid: 7,
+            thread_name: Cow::Borrowed(thread_name),
             call_chain,
-            samples: 42,
-            splits: Vec::new(),
-        });
-        assert_eq!(samples, 42);
+            samples: vec![(0, 1)],
+        };
+
+        // The frames go from the thread name to the leaf
+        cached_profiler.add_perf_sample(
+            sample("worker 1", vec![0x1000, 0x2000, 0x3000]),
+            &mut symbol_resolver,
+        );
+        cached_profiler.add_perf_sample(sample("t", vec![0x2000]), &mut symbol_resolver);
+        drop(cached_profiler);
         assert_eq!(
-            frames,
-            vec![
-                "blocker".to_string(),
-                "main".to_string(),
-                "nanosleep".to_string(),
-                "el0_svc_[k]".to_string(),
-                "[unknown]_[k]".to_string(),
-                "__schedule_[k]".to_string()
-            ]
+            std::fs::read_to_string(events_file.path()).unwrap(),
+            "0|7|worker_1;[unknown][kallsyms]_[k];[unknown][/missing/main.ko]_[k];\
+             [unknown][/missing/leaf.ko]_[k]\n0|7|t;[unknown][/missing/main.ko]_[k]\n"
         );
     }
 
     #[test]
     fn test_off_cpu_strip_probe_frames() {
-        let strip = |kernel_leaf_first: Vec<Symbol>| -> Vec<String> {
-            strip_probe_frames(kernel_leaf_first)
-                .into_iter()
-                .map(Symbol::into_frame_string)
+        let strip = |call_chain: Vec<Symbol>| -> Vec<String> {
+            strip_probe_frames(frames(call_chain))
+                .iter()
+                .map(|frame| frame.to_string())
                 .collect()
         };
         assert_eq!(
@@ -672,6 +752,48 @@ mod tests {
             ]),
             vec!["[unknown]_[k]", "schedule_[k]"]
         );
+    }
+
+    #[test]
+    fn test_off_cpu_strip_probe_frames_only_in_kernel_stack() {
+        // A user frame after the Kernel stack is never taken for `schedule`
+        let call_chain = frames(vec![
+            unknown(FrameType::Kernel),
+            sym("__schedule", FrameType::Kernel),
+            sym("schedule", FrameType::Native),
+        ]);
+        assert_eq!(strip_probe_frames(call_chain), frames_of(["schedule"]));
+    }
+
+    #[test]
+    fn test_cached_profiler_stacks() {
+        let mut symbol_resolver = SymbolResolver::default();
+        let profiler = Profiler::new_with_block_width(0, 1000);
+        let mut cached_profiler = CachedProfiler::new("cpu", profiler, None);
+        let mut add_sample = |cached_profiler: &mut CachedProfiler, pid, thread_name| {
+            let sample = PerfSample {
+                pid,
+                thread_name: Cow::Borrowed(thread_name),
+                call_chain: vec![0x1000, 0x2000],
+                samples: vec![(0, 1)],
+            };
+            cached_profiler.add_perf_sample(sample, &mut symbol_resolver);
+        };
+        // The second sample of a stack is added at its cached leaf node
+        add_sample(&mut cached_profiler, 7, "worker");
+        add_sample(&mut cached_profiler, 7, "worker");
+        assert_eq!(cached_profiler.cache_size, 1);
+        // The PID and the thread name are part of the stack
+        add_sample(&mut cached_profiler, 8, "worker");
+        add_sample(&mut cached_profiler, 7, "other");
+        assert_eq!(cached_profiler.cache_size, 3);
+
+        // A PID's mapping change drops its stacks, and the Kernel's drops every stack
+        cached_profiler.clear_cache(7);
+        assert_eq!(cached_profiler.cache_size, 1);
+        assert!(!cached_profiler.leaf_node_ids_cache.contains_key(&7));
+        cached_profiler.clear_cache(-1);
+        assert_eq!(cached_profiler.cache_size, 0);
     }
 
     #[test]

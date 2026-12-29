@@ -91,42 +91,18 @@ impl Profiler {
         }
     }
 
+    /// Insert a stack with its samples as a list of (sample_time_ms, count) pairs.
+    /// Returns the stack's leaf node id.
     pub fn insert_stack(
         &mut self,
         profile_type: &str,
-        sample_time_ms: i64,
         thread_state: ThreadState,
-        frames: &[String],
-        count: u64,
-    ) {
-        self.insert_stack_batch(
-            profile_type,
-            thread_state,
-            frames,
-            &[(sample_time_ms, count)],
-        );
-    }
+        frames: &[impl AsRef<str>],
+        samples: &[(i64, u64)],
+    ) -> u32 {
+        let block_samples =
+            block_samples(self.first_block_start_ms(), self.block_width_ms, samples);
 
-    /// Insert one stack whose samples are split into (sample_time_ms, count) splits over
-    /// several time blocks.
-    pub fn insert_stack_batch(
-        &mut self,
-        profile_type: &str,
-        thread_state: ThreadState,
-        frames: &[String],
-        splits: &[(i64, u64)],
-    ) {
-        // Turn each (sample_time_ms, count) to (block_idx, count).
-        let first_block_ms = self.first_block_start_ms();
-        let block_width_ms = self.block_width_ms;
-        let block_splits = splits.iter().filter_map(|&(sample_time_ms, count)| {
-            let offset_ms = sample_time_ms.saturating_sub(first_block_ms).max(0) as u64;
-            // This usually means the timestamps are off, so drop it to avoid unbounded memory alloc.
-            (offset_ms <= MAX_PROFILE_DURATION_MS)
-                .then_some(((offset_ms / block_width_ms) as usize, count))
-        });
-
-        // Look up before inserting, so that the profile type is not copied for every sample
         let builder = match self.profile_builders.get_mut(profile_type) {
             Some(builder) => builder,
             None => self
@@ -134,7 +110,23 @@ impl Profiler {
                 .entry(profile_type.to_string())
                 .or_default(),
         };
-        builder.insert_stack_batch(thread_state, frames, block_splits);
+
+        builder.insert_stack(thread_state, frames, block_samples)
+    }
+
+    /// Insert more samples to an existing leaf node.
+    pub fn add_leaf_samples(
+        &mut self,
+        profile_type: &str,
+        thread_state: ThreadState,
+        leaf_node: u32,
+        samples: &[(i64, u64)],
+    ) {
+        let block_samples =
+            block_samples(self.first_block_start_ms(), self.block_width_ms, samples);
+        if let Some(builder) = self.profile_builders.get_mut(profile_type) {
+            builder.add_leaf_samples(thread_state, leaf_node, block_samples);
+        }
     }
 
     /// Builds the profiles of the inserted stacks, and packs them into `packed_profiles`.
@@ -230,6 +222,20 @@ impl Profiler {
 /// Frame name of the root of every call tree.
 const ROOT_FRAME: &str = "[root]";
 
+/// Turn each (sample_time_ms, count) sample into (block_idx, count).
+fn block_samples(
+    first_block_ms: i64,
+    block_width_ms: u64,
+    samples: &[(i64, u64)],
+) -> impl Iterator<Item = (usize, u64)> + '_ {
+    samples.iter().filter_map(move |&(sample_time_ms, count)| {
+        let offset_ms = sample_time_ms.saturating_sub(first_block_ms).max(0) as u64;
+        // This usually means the timestamps are off, so drop it to avoid unbounded memory alloc.
+        (offset_ms <= MAX_PROFILE_DURATION_MS)
+            .then_some(((offset_ms / block_width_ms) as usize, count))
+    })
+}
+
 /// The building form of a profile, which allows easy updates of the call tree and blocks.
 /// Use seeded foldhash for hashmaps for better hashing performance.
 #[derive(Debug, Clone)]
@@ -263,29 +269,24 @@ impl ProfileBuilder {
         }
     }
 
-    /// Insert one stack with samples split into different blocks.
-    pub fn insert_stack_batch(
+    pub fn insert_stack(
         &mut self,
         thread_state: ThreadState,
-        frames: &[String],
-        block_splits: impl IntoIterator<Item = (usize, u64)>,
-    ) {
-        let mut block_splits = block_splits.into_iter().peekable();
-        if block_splits.peek().is_none() {
-            return;
-        }
-
+        frames: &[impl AsRef<str>],
+        block_samples: impl IntoIterator<Item = (usize, u64)>,
+    ) -> u32 {
         let mut node_id = 0u32;
         for frame_name in frames {
-            // Look up before inserting, so that only a new frame name is copied
+            let frame_name = frame_name.as_ref();
             let frame_id = match self.frame_ids.get(frame_name) {
                 Some(&frame_id) => frame_id,
                 None => {
                     let frame_id = self.frame_ids.len() as u32;
-                    self.frame_ids.insert(frame_name.clone(), frame_id);
+                    self.frame_ids.insert(frame_name.to_string(), frame_id);
                     frame_id
                 }
             };
+
             node_id = match self.children.entry((node_id, frame_id)) {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
@@ -297,7 +298,18 @@ impl ProfileBuilder {
             };
         }
 
-        for (block_idx, count) in block_splits {
+        self.add_leaf_samples(thread_state, node_id, block_samples);
+
+        node_id
+    }
+
+    pub fn add_leaf_samples(
+        &mut self,
+        thread_state: ThreadState,
+        node_id: u32,
+        block_samples: impl IntoIterator<Item = (usize, u64)>,
+    ) {
+        for (block_idx, count) in block_samples {
             if self.blocks.len() <= block_idx {
                 self.blocks
                     .resize_with(block_idx + 1, foldhash::HashMap::default);
@@ -865,7 +877,7 @@ mod tests {
         for &(sample_time_ms, thread_state, frames, count) in samples {
             let frames: Vec<String> = frames.iter().map(|frame| frame.to_string()).collect();
             let block_idx = (sample_time_ms / 1000) as usize;
-            builder.insert_stack_batch(thread_state, &frames, [(block_idx, count)]);
+            builder.insert_stack(thread_state, &frames, [(block_idx, count)]);
         }
         builder.build()
     }
@@ -992,7 +1004,7 @@ mod tests {
         let start_time_ms = 1_790_000_000_000;
         let past_ms = start_time_ms + MAX_PROFILE_DURATION_MS as i64 + 1;
         let kept_num_blocks = 1_000 / 20 + 1;
-        // (start time, splits, samples kept, number of blocks): only the first split is kept. A
+        // (start time, samples, samples kept, number of blocks): only the first sample is kept. A
         // wrong start time of 0 puts an epoch timestamp decades past the start.
         let cases = [
             (
@@ -1004,12 +1016,12 @@ mod tests {
             (0, vec![(start_time_ms, 4)], 0, 0),
             (i64::MIN, vec![(i64::MAX, 8)], 0, 0),
         ];
-        for (start_time_ms, splits, samples_kept, num_blocks) in cases {
+        for (start_time_ms, samples, samples_kept, num_blocks) in cases {
             let mut profiler = Profiler::new_with_block_width(start_time_ms, 20);
-            profiler.insert_stack_batch("cpu", ThreadState::None, &frames, &splits);
+            profiler.insert_stack("cpu", ThreadState::None, &frames, &samples);
             let profile = profiler.profile_builders.remove("cpu").unwrap().build();
-            let samples = profile.get_samples(&["main", "work"], None, &[ThreadState::None], false);
-            assert_eq!(samples, samples_kept);
+            let kept = profile.get_samples(&["main", "work"], None, &[ThreadState::None], false);
+            assert_eq!(kept, samples_kept);
             assert_eq!(profile.node_samples.num_blocks(), num_blocks);
         }
     }
@@ -1082,7 +1094,7 @@ mod tests {
         ] {
             for profile_type in ["cpu", "wall"] {
                 let sample_time_ms = first_block_ms + offset_ms;
-                profiler.insert_stack(profile_type, sample_time_ms, RUNNABLE, &frames, count);
+                profiler.insert_stack(profile_type, RUNNABLE, &frames, &[(sample_time_ms, count)]);
             }
         }
         profiler.finish_build();
@@ -1386,30 +1398,59 @@ mod tests {
     }
 
     #[test]
-    fn test_insert_stack_batch_matches_insert_per_split() {
+    fn test_insert_stack_matches_insert_per_sample() {
         let frames = ["java.lang.Thread.run_[j]", "java.lang.Object.wait_[j]"].map(String::from);
-        let block_splits = [(0, 2), (1, 3), (3, 1)];
+        let block_samples = [(0, 2), (1, 3), (3, 1)];
 
         let mut batched = ProfileBuilder::new();
-        batched.insert_stack_batch(SLEEPING, &frames, block_splits);
-        let mut per_split = ProfileBuilder::new();
-        for block_split in block_splits {
-            per_split.insert_stack_batch(SLEEPING, &frames, [block_split]);
+        batched.insert_stack(SLEEPING, &frames, block_samples);
+        let mut per_sample = ProfileBuilder::new();
+        for block_sample in block_samples {
+            per_sample.insert_stack(SLEEPING, &frames, [block_sample]);
         }
-        let (batched, per_split) = (batched.build(), per_split.build());
+        let (batched, per_sample) = (batched.build(), per_sample.build());
         assert_eq!(
             batched.frames.node_frame_ids(),
-            per_split.frames.node_frame_ids()
+            per_sample.frames.node_frame_ids()
         );
-        assert_eq!(batched.node_subtree_ends, per_split.node_subtree_ends);
+        assert_eq!(batched.node_subtree_ends, per_sample.node_subtree_ends);
         // The leaf (node 2) holds all 6 samples, split across their blocks.
         assert_eq!(batched.node_samples.num_blocks(), 4);
         let batched_blocks = batched.node_samples.into_blocks();
-        assert_eq!(batched_blocks, per_split.node_samples.into_blocks());
+        assert_eq!(batched_blocks, per_sample.node_samples.into_blocks());
 
         let blocks = &batched_blocks[&SLEEPING];
         assert_eq!(blocks.leaf_nodes, [2, 2, 2]);
         assert_eq!(blocks.num_samples, [2, 3, 1]);
         assert_eq!(blocks.block_offsets, [0, 1, 2, 2, 3]);
+    }
+
+    #[test]
+    fn test_add_leaf_samples_matches_insert_stack() {
+        let frames = ["java.lang.Thread.run_[j]", "java.lang.Object.wait_[j]"].map(String::from);
+        let (first_samples, more_samples) = ([(1_000, 2)], [(1_000, 1), (1_050, 3)]);
+
+        let mut by_stack = Profiler::new_with_block_width(1_000, 20);
+        by_stack.insert_stack("wall", SLEEPING, &frames, &first_samples);
+        by_stack.insert_stack("wall", RUNNABLE, &frames, &more_samples);
+        let mut by_leaf = Profiler::new_with_block_width(1_000, 20);
+        let leaf_node = by_leaf.insert_stack("wall", SLEEPING, &frames, &first_samples);
+        assert_eq!(leaf_node, 2);
+        by_leaf.add_leaf_samples("wall", RUNNABLE, 2, &more_samples);
+        by_stack.finish_build();
+        by_leaf.finish_build();
+        assert_eq!(
+            serde_json::to_string(&by_stack.packed_profiles["wall"]).unwrap(),
+            serde_json::to_string(&by_leaf.packed_profiles["wall"]).unwrap()
+        );
+
+        // A stack whose samples are all dropped is still inserted, without samples.
+        let mut dropped = Profiler::new_with_block_width(1_000, 20);
+        let too_late_ms = 1_000 + MAX_PROFILE_DURATION_MS as i64 + 1;
+        assert_eq!(
+            dropped.insert_stack("wall", SLEEPING, &frames, &[(too_late_ms, 1)]),
+            2
+        );
+        assert!(dropped.profile_builders["wall"].blocks.is_empty());
     }
 }

@@ -17,31 +17,27 @@ fn create_profiler_instance(group_name: &str) -> Profiler {
     let ts = ThreadState::from_jfr_name("STATE_DEFAULT");
     pd.insert_stack(
         group_name,
-        0,
         ts,
         &["frame1", "frame2"].map(String::from),
-        100,
+        &[(0, 100)],
     );
     pd.insert_stack(
         group_name,
-        0,
         ts,
         &["frame1", "frame2", "frame3"].map(String::from),
-        110,
+        &[(0, 110)],
     );
     pd.insert_stack(
         group_name,
-        0,
         ts,
         &["frame4", "frame5", "frame6"].map(String::from),
-        75,
+        &[(0, 75)],
     );
     pd.insert_stack(
         group_name,
-        0,
         ts,
         &["frame1", "frame7"].map(String::from),
-        90,
+        &[(0, 90)],
     );
     pd.finish_build();
     pd

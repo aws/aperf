@@ -4,25 +4,20 @@ pub mod off_cpu;
 pub mod on_cpu;
 pub mod parser;
 
-use crate::profiling::symbols::Symbol;
+use std::borrow::Cow;
 
 /// The information of a parsed Perf sample.
 #[derive(Default, Debug)]
-struct PerfSample {
+struct PerfSample<'a> {
     /// The PID that this sample belongs to.
     pid: i32,
-    /// The timestamp of the sample in nanoseconds from the EPOCH.
-    timestamp: u64,
     /// The name of the sampled thread.
-    thread_name: String,
-    /// The symbolicated call chain of the sample.
-    /// The order is from leaf to root.
-    call_chain: Vec<Symbol>,
-    /// Sample weight: 1 for a Perf sample, off-CPU microseconds for an off-CPU event.
-    samples: u64,
-    /// `samples` per block as `(time_ms, count)` over the blocks an off-CPU event touched;
-    /// empty for a Perf sample.
-    splits: Vec<(i64, u64)>,
+    thread_name: Cow<'a, str>,
+    /// The instruction addresses of the call chain, from leaf to root.
+    call_chain: Vec<u64>,
+    /// The samples as `(time_ms, count)` from the EPOCH: one with a count of 1 for a Perf
+    /// sample, and the off-CPU microseconds of every block an off-CPU event touched.
+    samples: Vec<(i64, u64)>,
 }
 
 fn clock_ns(clock_id: libc::clockid_t) -> u64 {

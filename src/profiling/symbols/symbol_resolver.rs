@@ -10,6 +10,10 @@ use log::{debug, error, warn};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
+
+/// The most frames `SymbolResolver::frame_cache` holds before it is cleared.
+const MAX_CACHED_FRAMES: usize = 1_000_000;
 
 #[derive(Default)]
 pub struct SymbolResolver {
@@ -30,6 +34,13 @@ pub struct SymbolResolver {
     kernel_space_start_address: u64,
     /// Whether to create the frame unwinder to support leaf frame recovery.
     support_leaf_caller_recovery: bool,
+    /// The frame names of resolved addresses by PID (-1 for Kernel addresses), dropped when the
+    /// PID's mappings change or it exits.
+    frame_cache: foldhash::HashMap<i32, foldhash::HashMap<u64, Rc<str>>>,
+    /// The cache size.
+    num_cached_frames: usize,
+    /// One shared copy of each frame name resolved so far.
+    frame_names: foldhash::HashSet<Rc<str>>,
 }
 
 impl SymbolResolver {
@@ -79,6 +90,8 @@ impl SymbolResolver {
         page_offset: u64,
         filename: String,
     ) {
+        self.drop_cached_frames(pid);
+
         if pid == -1 {
             self.mmap_resolver
                 .handle_kernel_mmap(start_addr, len, page_offset, filename)
@@ -106,6 +119,7 @@ impl SymbolResolver {
     pub fn handle_forked_process_mmap(&mut self, ppid: i32, pid: i32) {
         self.mmap_resolver.handle_fork(ppid, pid);
         self.jit_symbol_tables.remove(&pid);
+        self.drop_cached_frames(pid);
     }
 
     /// Handle the case where a process execs - its previous address space and JIT
@@ -113,6 +127,21 @@ impl SymbolResolver {
     pub fn handle_exec(&mut self, pid: i32) {
         self.mmap_resolver.handle_exec(pid);
         self.jit_symbol_tables.remove(&pid);
+        self.drop_cached_frames(pid);
+    }
+
+    /// Handle the case where a process's main thread exits.
+    pub fn handle_exit(&mut self, pid: i32) {
+        self.drop_cached_frames(pid);
+        // After the main thread exits, other threads might still be running, so we keep its
+        // mmap entries to be able to resolve later samples.
+    }
+
+    /// Drop a PID's cached frames.
+    fn drop_cached_frames(&mut self, pid: i32) {
+        if let Some(frames) = self.frame_cache.remove(&pid) {
+            self.num_cached_frames -= frames.len();
+        }
     }
 
     /// Store a pair of ELF file path and its Build-ID, to help search for the original build
@@ -121,8 +150,47 @@ impl SymbolResolver {
         self.elf_build_ids.add_build_id(elf_file_path, build_id)
     }
 
+    /// Resolve an instruction address of a PID into its frame name.
+    pub fn resolve(&mut self, pid: i32, addr: u64) -> Rc<str> {
+        let pid = if addr >= self.kernel_space_start_address {
+            -1
+        } else {
+            pid
+        };
+
+        if let Some(frame) = self
+            .frame_cache
+            .get(&pid)
+            .and_then(|frames| frames.get(&addr))
+        {
+            return frame.clone();
+        }
+
+        let frame_name_string = self.resolve_addr(pid, addr).into_frame_string();
+        // Use a shared copy for all frame names.
+        let frame_name = match self.frame_names.get(frame_name_string.as_str()) {
+            Some(frame) => frame.clone(),
+            None => {
+                let frame = Rc::<str>::from(frame_name_string);
+                self.frame_names.insert(frame.clone());
+                frame
+            }
+        };
+        if self.num_cached_frames >= MAX_CACHED_FRAMES {
+            self.frame_cache.clear();
+            self.num_cached_frames = 0;
+        }
+        self.frame_cache
+            .entry(pid)
+            .or_default()
+            .insert(addr, frame_name.clone());
+        self.num_cached_frames += 1;
+
+        frame_name
+    }
+
     /// Resolve an instruction address of a PID into a symbol.
-    pub fn resolve(&mut self, pid: i32, addr: u64) -> Symbol {
+    fn resolve_addr(&mut self, pid: i32, addr: u64) -> Symbol {
         if addr >= self.kernel_space_start_address {
             self.resolve_kernel_addr(addr)
         } else {
@@ -139,7 +207,7 @@ impl SymbolResolver {
             return Symbol {
                 name: symbol_name,
                 resolved: true,
-                source: Some(("kallsyms".to_string(), addr)),
+                source: None,
                 frame_type: FrameType::Kernel,
             };
         }
@@ -181,12 +249,7 @@ impl SymbolResolver {
             .resolve(addr);
 
         let (name, resolved, source, frame_type) = match symbol_name {
-            Some(symbol_name) => (
-                symbol_name,
-                true,
-                Some((format!("perf-{pid}.map"), addr)),
-                FrameType::Jit,
-            ),
+            Some(symbol_name) => (symbol_name, true, None, FrameType::Jit),
             None => (String::default(), false, None, FrameType::default()),
         };
 
@@ -365,5 +428,74 @@ impl SymbolResolver {
             .and_then(|elf_symbol_table| {
                 elf_symbol_table.recover_leaf_frame_caller(leaf_file_offset, lr, fp, sp)
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_drops_cached_frames_when_mappings_change() {
+        let mut symbol_resolver = SymbolResolver {
+            kernel_space_start_address: 0xffff_0000_0000_0000,
+            ..Default::default()
+        };
+        assert_eq!(&*symbol_resolver.resolve(7, 0x1000), "[unknown]");
+
+        // The new mapping of the address replaces the cached frame
+        symbol_resolver.add_mmap(7, 0x1000, 0x1000, 0, "/missing/lib.so".to_string());
+        assert_eq!(
+            &*symbol_resolver.resolve(7, 0x1000),
+            "[unknown][/missing/lib.so]"
+        );
+        symbol_resolver.handle_exec(7);
+        assert_eq!(&*symbol_resolver.resolve(7, 0x1000), "[unknown]");
+
+        // A forked process gets its parent's mappings in place of its cached frames
+        symbol_resolver.add_mmap(3, 0x1000, 0x1000, 0, "/missing/parent.so".to_string());
+        symbol_resolver.handle_forked_process_mmap(3, 7);
+        assert_eq!(
+            &*symbol_resolver.resolve(7, 0x1000),
+            "[unknown][/missing/parent.so]"
+        );
+        symbol_resolver.handle_exit(7);
+        assert!(!symbol_resolver.frame_cache.contains_key(&7));
+
+        // Every process shares the frames of Kernel addresses, and identical names one copy
+        let kernel_frame = symbol_resolver.resolve(7, 0xffff_0000_0000_1000);
+        assert!(Rc::ptr_eq(
+            &kernel_frame,
+            &symbol_resolver.resolve(8, 0xffff_0000_0000_1000)
+        ));
+        assert!(!symbol_resolver.frame_cache.contains_key(&8));
+        assert!(Rc::ptr_eq(
+            &symbol_resolver.resolve(8, 0x2000),
+            &symbol_resolver.resolve(9, 0x3000)
+        ));
+    }
+
+    #[test]
+    fn test_resolve_clears_full_frame_cache() {
+        let mut symbol_resolver = SymbolResolver {
+            kernel_space_start_address: 0xffff_0000_0000_0000,
+            ..Default::default()
+        };
+        // Only new frames count
+        symbol_resolver.resolve(7, 0x1000);
+        symbol_resolver.resolve(7, 0x1000);
+        assert_eq!(symbol_resolver.num_cached_frames, 1);
+
+        // Dropped frames no longer count
+        symbol_resolver.resolve(8, 0x2000);
+        symbol_resolver.handle_exit(8);
+        assert_eq!(symbol_resolver.num_cached_frames, 1);
+
+        // A new frame clears the full cache before it is added
+        symbol_resolver.num_cached_frames = MAX_CACHED_FRAMES;
+        symbol_resolver.resolve(8, 0x2000);
+        assert!(!symbol_resolver.frame_cache.contains_key(&7));
+        assert_eq!(symbol_resolver.frame_cache[&8].len(), 1);
+        assert_eq!(symbol_resolver.num_cached_frames, 1);
     }
 }
