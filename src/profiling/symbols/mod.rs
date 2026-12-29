@@ -2,12 +2,14 @@
 
 use crate::profiling::FrameType;
 use std::cell::OnceCell;
+use std::fmt;
 
 mod debug_files;
 mod elf_build_ids;
 mod elf_symbols;
 mod jit_symbols;
 mod kernel_symbols;
+mod line_table;
 pub(super) mod mmap_resolver;
 pub mod symbol_resolver;
 mod vdso_symbols;
@@ -33,6 +35,19 @@ impl SymbolTableEntry {
             name,
             demangled_name: OnceCell::new(),
         }
+    }
+}
+
+/// The source file and line that an instruction was compiled from.
+#[derive(Debug, PartialEq)]
+pub struct SourceLocation {
+    pub file: String,
+    pub line: u32,
+}
+
+impl fmt::Display for SourceLocation {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}:{}", self.file, self.line)
     }
 }
 

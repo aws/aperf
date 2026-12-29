@@ -4,7 +4,7 @@ use crate::profiling::symbols::jit_symbols::JitSymbols;
 use crate::profiling::symbols::kernel_symbols::KernelSymbols;
 use crate::profiling::symbols::mmap_resolver::MmapResolver;
 use crate::profiling::symbols::vdso_symbols::read_vdso_elf_data;
-use crate::profiling::symbols::{Symbol, DEBUG_FILE_DIR, VDSO_ELF_FILE_PATH};
+use crate::profiling::symbols::{SourceLocation, Symbol, DEBUG_FILE_DIR, VDSO_ELF_FILE_PATH};
 use crate::profiling::FrameType;
 use log::{debug, error, warn};
 use std::collections::{HashMap, HashSet};
@@ -34,6 +34,8 @@ pub struct SymbolResolver {
     kernel_space_start_address: u64,
     /// Whether to create the frame unwinder to support leaf frame recovery.
     support_leaf_caller_recovery: bool,
+    /// Whether to support resolving a file offset to its source file and line.
+    support_source_lines: bool,
     /// The frame names of resolved addresses by PID (-1 for Kernel addresses), dropped when the
     /// PID's mappings change or it exits.
     frame_cache: foldhash::HashMap<i32, foldhash::HashMap<u64, Rc<str>>>,
@@ -74,6 +76,12 @@ impl SymbolResolver {
         }
 
         symbol_resolver
+    }
+
+    /// Support resolving a file offset to its source file and line.
+    pub fn with_source_line_support(mut self) -> Self {
+        self.support_source_lines = true;
+        self
     }
 
     /// Whether the resolver supports leaf frame recovery.
@@ -318,6 +326,20 @@ impl SymbolResolver {
         }
     }
 
+    /// Resolve a file offset in an ELF file to its source file and line.
+    pub fn resolve_location(
+        &mut self,
+        pid: i32,
+        elf_file_path: &str,
+        file_offset: u64,
+    ) -> Option<SourceLocation> {
+        self.lazy_load_elf_file(pid, elf_file_path);
+
+        self.elf_symbol_tables
+            .get(elf_file_path)?
+            .resolve_location(file_offset)
+    }
+
     /// Attempt to load the data of an ELF file and use it to build the ELF symbol table.
     fn lazy_load_elf_file(&mut self, pid: i32, elf_file_path: &str) {
         if self.elf_symbol_tables.contains_key(elf_file_path) {
@@ -388,6 +410,7 @@ impl SymbolResolver {
                 ElfSymbols::from_elf_data(
                     &elf_data,
                     self.support_leaf_caller_recovery,
+                    self.support_source_lines,
                     Path::new(DEBUG_FILE_DIR),
                 )
                 .unwrap_or_else(|error| {
