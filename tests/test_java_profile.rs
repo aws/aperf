@@ -45,7 +45,7 @@ fn create_jps_map(data_dir: &Path, run_name: &str, process_map: HashMap<String, 
 fn create_profiler_data(data_dir: &Path, pid: &str) {
     let mut profiler = Profiler::new_with_block_width(0, 20);
     let frames = ["main".to_string()];
-    profiler.insert_stack("cpu", 0, ThreadState::AsyncDefault, &frames, 1);
+    profiler.insert_stack("cpu", ThreadState::AsyncDefault, &frames, &[(0, 1)]);
     profiler.finish_build();
     fs::write(
         data_dir.join(format!("java_profiler_data_{}.json", pid)),

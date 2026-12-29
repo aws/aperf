@@ -448,7 +448,7 @@ mod tests {
     fn test_self_samples_are_kept_within_the_same_block_idx_range() {
         let mut builder = super::super::ProfileBuilder::new();
         let frames = ["main".to_string()];
-        builder.insert_stack_batch(ThreadState::AsyncDefault, &frames, [(0, 1), (1, 2)]);
+        builder.insert_stack(ThreadState::AsyncDefault, &frames, [(0, 1), (1, 2)]);
         let mut node_samples = builder.build().node_samples;
         assert_eq!(node_samples.get_total_samples(&[]), 3);
 

@@ -1159,7 +1159,12 @@ mod tests {
         use crate::data::common::data_formats::{GraphData, GraphGroup, ProfilingData};
         use crate::profiling::{Profiler, ThreadState};
         let mut profiler = Profiler::new_with_block_width(5000, 20);
-        profiler.insert_stack("cpu", 5000, ThreadState::None, &["main".to_string()], 3);
+        profiler.insert_stack(
+            "cpu",
+            ThreadState::None,
+            &["main".to_string()],
+            &[(5000, 3)],
+        );
         profiler.finish_build();
         let mut profiling_data = ProfilingData::default();
         profiling_data.profilers.insert("cpu".to_string(), profiler);
@@ -1212,7 +1217,12 @@ mod tests {
         // A sample before the collection, in seconds 1 and 2, at its end, and after it
         let mut profiler = Profiler::new_with_block_width(-1_000, 20);
         for time_ms in [-1_000, 1_500, 2_500, END_MS, 41_000] {
-            profiler.insert_stack("cpu", time_ms, ThreadState::None, &["main".to_string()], 1);
+            profiler.insert_stack(
+                "cpu",
+                ThreadState::None,
+                &["main".to_string()],
+                &[(time_ms, 1)],
+            );
         }
         profiler.finish_build();
         let mut profiling_data = ProfilingData::default();

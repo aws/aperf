@@ -58,6 +58,9 @@ pub fn build_java_profiler_data(
     let mut humanized_class_name_cache: HashMap<i64, String> = HashMap::new();
     // Cache: method_id -> its saved-event stack frame line, up to the line number
     let mut event_frame_line_cache: HashMap<i64, String> = HashMap::new();
+    // Cache: (profile type, stack trace id, allocated class id) -> leaf node, for this chunk
+    let mut chunk_leaf_nodes: foldhash::HashMap<(&str, i32, Option<i32>), u32> =
+        foldhash::HashMap::default();
 
     let mut profiler = Profiler::new(reader.start_nanos / 1_000_000, init_params);
 
@@ -69,6 +72,8 @@ pub fn build_java_profiler_data(
     loop {
         match reader.read_event() {
             Ok(JfrEvent::EndOfChunk) => {
+                // A stack trace id refers to the chunk's own constant pool.
+                chunk_leaf_nodes.clear();
                 if !reader.has_more_chunks().unwrap_or(false) {
                     break;
                 }
@@ -86,7 +91,7 @@ pub fn build_java_profiler_data(
                     );
                 }
 
-                let (profile_type, thread_state, samples, time_span_ns) = match &event {
+                let (profile_type, thread_state, count, time_span_ns) = match &event {
                     JfrEvent::ExecutionSample(e) => {
                         let ptype = match e.sample_type {
                             ExecSampleType::Execution
@@ -110,6 +115,18 @@ pub fn build_java_profiler_data(
                 };
 
                 num_samples += 1;
+
+                let class_id = match &event {
+                    JfrEvent::AllocationSample(e) => Some(e.class_id),
+                    _ => None,
+                };
+                let stack_key = (profile_type, event.stack_trace_id(), class_id);
+                let samples =
+                    spread_wall_batch(sample_time_ms, time_span_ns, count, profiler.block_width_ms);
+                if let Some(&leaf_node) = chunk_leaf_nodes.get(&stack_key) {
+                    profiler.add_leaf_samples(profile_type, thread_state, leaf_node, &samples);
+                    continue;
+                }
 
                 if let Some(trace) = reader.stack_traces.get(&(event.stack_trace_id() as i64)) {
                     let mut frames: Vec<String> = trace
@@ -145,24 +162,20 @@ pub fn build_java_profiler_data(
                         })
                         .collect();
 
-                    if let JfrEvent::AllocationSample(e) = &event {
+                    if let Some(class_id) = class_id {
                         let cls = humanized_class_name_cache
-                            .entry(e.class_id as i64)
+                            .entry(class_id as i64)
                             .or_insert_with(|| {
-                                jvm_type_to_human(&reader.resolve_class(e.class_id as i64))
+                                jvm_type_to_human(&reader.resolve_class(class_id as i64))
                             });
                         let frame = format!("{}{}", cls, FrameType::Inlined.literal_suffix());
                         frames.push(frame);
                     }
 
                     if !frames.is_empty() {
-                        let splits = spread_wall_batch(
-                            sample_time_ms,
-                            time_span_ns,
-                            samples,
-                            profiler.block_width_ms,
-                        );
-                        profiler.insert_stack_batch(profile_type, thread_state, &frames, &splits);
+                        let leaf_node_id =
+                            profiler.insert_stack(profile_type, thread_state, &frames, &samples);
+                        chunk_leaf_nodes.insert(stack_key, leaf_node_id);
                     }
                 }
             }
@@ -508,20 +521,20 @@ fn format_duration_nanos(nanos: i64) -> String {
 fn spread_wall_batch(
     start_ms: i64,
     time_span_ns: i64,
-    samples: u64,
+    count: u64,
     block_width_ms: u64,
 ) -> Vec<(i64, u64)> {
-    if samples <= 1 || time_span_ns <= 0 {
-        return vec![(start_ms, samples)];
+    if count <= 1 || time_span_ns <= 0 {
+        return vec![(start_ms, count)];
     }
     let width = block_width_ms.max(1) as i64;
-    let step_ns = time_span_ns as f64 / (samples - 1) as f64;
+    let step_ns = time_span_ns as f64 / (count - 1) as f64;
     let mut runs: Vec<(i64, u64)> = Vec::new();
-    for i in 0..samples {
+    for i in 0..count {
         let time_ms = start_ms + (i as f64 * step_ns / 1_000_000.0) as i64;
         match runs.last_mut() {
-            Some((run_ms, count)) if run_ms.div_euclid(width) == time_ms.div_euclid(width) => {
-                *count += 1
+            Some((run_ms, run_count)) if run_ms.div_euclid(width) == time_ms.div_euclid(width) => {
+                *run_count += 1
             }
             _ => runs.push((time_ms, 1)),
         }
