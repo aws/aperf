@@ -75,7 +75,8 @@ linux-perf-event-reader = "0.10"
 object = { version = "0.36", features = ["read"] }
 cpp_demangle = "0.5"
 rustc-demangle = "0.1"
-gimli = { version = "0.33", default-features = false, features = ["read-core", "endian-reader"] }
+gimli = { version = "0.34", default-features = false, features = ["read-core", "endian-reader", "std"] }
+addr2line = { version = "0.27.1", default-features = false }
 lzma-rs = "0.3"
 
 [features]

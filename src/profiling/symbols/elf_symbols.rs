@@ -1,7 +1,8 @@
 use crate::profiling::symbols::debug_files::find_debug_file;
 use crate::profiling::symbols::demangle_symbol;
+use crate::profiling::symbols::line_table::LineTable;
 use crate::profiling::symbols::{
-    prefer_second_symbol, resolve_symbol, RawSymbol, SymbolTableEntry,
+    prefer_second_symbol, resolve_symbol, RawSymbol, SourceLocation, SymbolTableEntry,
 };
 use anyhow::Result;
 use log::debug;
@@ -61,14 +62,18 @@ pub struct ElfSymbols {
     cfi_rule_table: Vec<CfiRuleTableEntry>,
     /// True for ET_DYN (shared libraries and PIE executables).
     is_dyn: bool,
+    /// The line table of the ELF file, only built with `support_source_lines`.
+    line_table: Option<LineTable>,
 }
 
 impl ElfSymbols {
-    /// Parse the contents of an ELF file and build the symbol table. If the ELF file has no symbols
-    /// of its own, use its debug file under `debug_file_dir`.
+    /// Parse the contents of an ELF file and build the symbol table and line table (if
+    /// `support_source_lines`). If the ELF file has no symbols or line info of its own, use its
+    /// debug file under `debug_file_dir`.
     pub fn from_elf_data(
         elf_data: &[u8],
         support_leaf_frame_recovery: bool,
+        support_source_lines: bool,
         debug_file_dir: &Path,
     ) -> Result<Self> {
         let elf_obj = object::File::parse(elf_data)?;
@@ -150,7 +155,12 @@ impl ElfSymbols {
             );
         }
         let has_symtab = elf_obj.symbol_table().is_some() || mini_elf_obj.is_some();
-        if !has_symtab {
+        let mut line_table = None;
+        if support_source_lines && elf_obj.section_by_name(".debug_line").is_some() {
+            line_table = Some(LineTable::from_elf(&elf_obj));
+        }
+        let needs_debug_file_lines = support_source_lines && line_table.is_none();
+        if !has_symtab || needs_debug_file_lines {
             if let Some(debug_file) = elf_obj
                 .build_id()
                 .ok()
@@ -158,20 +168,33 @@ impl ElfSymbols {
                 .and_then(|build_id| find_debug_file(build_id, debug_file_dir))
             {
                 match object::File::parse(&debug_file) {
-                    Ok(debug_obj) => collect_raw_symbols(
-                        &text_and_data_sections(&debug_obj),
-                        debug_obj.symbols(),
-                        &mut raw_symbols,
-                        // a throwaway index map, so parse_plt never sees the debug file's indices
-                        &mut HashMap::new(),
-                        plt_address_range,
-                    ),
+                    Ok(debug_obj) => {
+                        if !has_symtab {
+                            collect_raw_symbols(
+                                &text_and_data_sections(&debug_obj),
+                                debug_obj.symbols(),
+                                &mut raw_symbols,
+                                // a throwaway index map, so parse_plt never sees the debug file's
+                                // indices
+                                &mut HashMap::new(),
+                                plt_address_range,
+                            );
+                        }
+                        if needs_debug_file_lines {
+                            line_table = Some(LineTable::from_elf(&debug_obj));
+                        }
+                    }
                     Err(error) => {
                         debug!("Ignoring a debug file that could not be parsed: {error}")
                     }
                 }
             }
         }
+        let line_table = line_table.and_then(|line_table| {
+            line_table
+                .inspect_err(|error| debug!("Failed to build the line table: {error}"))
+                .ok()
+        });
         let mut symbol_table = process_raw_symbols(raw_symbols);
 
         let plt_symbols = parse_plt(
@@ -202,6 +225,7 @@ impl ElfSymbols {
             load_segments,
             cfi_rule_table,
             is_dyn,
+            line_table,
         })
     }
 
@@ -214,6 +238,13 @@ impl ElfSymbols {
             self.file_offset_to_p_vaddr(file_offset)?,
             &self.symbol_table,
         )
+    }
+
+    /// Resolve a file_offset into its source file and line.
+    pub fn resolve_location(&self, file_offset: u64) -> Option<SourceLocation> {
+        self.line_table
+            .as_ref()?
+            .resolve(self.file_offset_to_p_vaddr(file_offset)?)
     }
 
     /// Unwind the leaf caller frame by checking the corresponding CFI rule and deciding if the
@@ -448,6 +479,11 @@ fn parse_plt(
     };
     let relocation_section_size = relocation_section_data.len();
     if relocation_entry_size == 0 || relocation_section_size % relocation_entry_size != 0 {
+        return entries;
+    }
+    // Skip tables with smaller entries than what's read, like a 32-bit .rel.plt
+    let bytes_read_per_entry = if use_rela { 16 } else { 12 };
+    if relocation_entry_size < bytes_read_per_entry {
         return entries;
     }
 
@@ -717,15 +753,24 @@ fn collect_cfi_rules<'a, S>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use object::read::elf::FileHeader;
     use std::fs;
     use std::path::PathBuf;
     use std::process::Command;
 
     const SOURCE: &str = "
 #include <stdio.h>
-__attribute__((noinline, used)) static int local_fn(int x) { puts(\"local\"); return x + 1; }
-__attribute__((noinline, used)) int exported_fn(int x) { return local_fn(x) * 2; }
-int main(int argc, char **argv) { return exported_fn(argc); }
+__attribute__((noinline, used)) static int local_fn(int x) {
+    puts(\"local\");
+    return x + 1;
+}
+__attribute__((noinline, used)) int exported_fn(int x) {
+    int y = local_fn(x);
+    return y * 2;
+}
+int main(int argc, char **argv) {
+    return exported_fn(argc);
+}
 ";
     const BUILD_ID: &str = "0123456789abcdef0123456789abcdef01234567";
     const OTHER_BUILD_ID: &str = "fedcba9876543210fedcba9876543210fedcba98";
@@ -768,11 +813,82 @@ int main(int argc, char **argv) { return exported_fn(argc); }
     /// The symbol table that `from_elf_data` builds for `binary`, as (addr, size, name).
     fn table(binary: &Path, debug_file_dir: &Path) -> Vec<(u64, u64, String)> {
         let data = fs::read(binary).unwrap();
-        ElfSymbols::from_elf_data(&data, false, debug_file_dir)
+        ElfSymbols::from_elf_data(&data, false, false, debug_file_dir)
             .unwrap()
             .symbol_table
             .into_iter()
             .map(|entry| (entry.addr, entry.size, entry.name))
+            .collect()
+    }
+
+    /// Converts a p_vaddr into a file offset, the inverse of `file_offset_to_p_vaddr`.
+    fn p_vaddr_to_file_offset(elf_symbols: &ElfSymbols, p_vaddr: u64) -> Option<u64> {
+        elf_symbols
+            .load_segments
+            .iter()
+            .find(|segment| (segment.p_vaddr..segment.p_vaddr + segment.size).contains(&p_vaddr))
+            .map(|segment| p_vaddr - segment.p_vaddr + segment.file_offset)
+    }
+
+    /// The address of every 4 bytes of `local_fn` and `exported_fn`.
+    fn function_addresses(binary: &Path, debug_file_dir: &Path) -> Vec<u64> {
+        let table = table(binary, debug_file_dir);
+        ["local_fn", "exported_fn"]
+            .iter()
+            .flat_map(|function| {
+                let (addr, size, _) = table.iter().find(|(_, _, name)| name == function).unwrap();
+                (*addr..addr + size).step_by(4)
+            })
+            .collect()
+    }
+
+    /// The location that `resolve_location` returns for every 4 bytes (one AArch64 instruction) of
+    /// `local_fn` and `exported_fn`, each with its address in hex.
+    fn resolved_locations(
+        binary: &Path,
+        debug_file_dir: &Path,
+    ) -> Vec<(String, Option<SourceLocation>)> {
+        let data = fs::read(binary).unwrap();
+        let elf_symbols = ElfSymbols::from_elf_data(&data, false, true, debug_file_dir).unwrap();
+        function_addresses(binary, debug_file_dir)
+            .into_iter()
+            .map(|addr| {
+                let file_offset = p_vaddr_to_file_offset(&elf_symbols, addr).unwrap();
+                let location = elf_symbols.resolve_location(file_offset);
+                (format!("{addr:#x}"), location)
+            })
+            .collect()
+    }
+
+    /// The ground truth to compare `resolved_locations` against: the lines come from binutils
+    /// `addr2line`, and the file is `source`.
+    fn expected_locations(
+        binary: &Path,
+        debug_file_dir: &Path,
+        source: &Path,
+    ) -> Vec<(String, Option<SourceLocation>)> {
+        let addresses: Vec<String> = function_addresses(binary, debug_file_dir)
+            .iter()
+            .map(|addr| format!("{addr:#x}"))
+            .collect();
+        let output = Command::new("addr2line")
+            .arg("-e")
+            .arg(binary)
+            .args(&addresses)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout.lines().count(), addresses.len());
+        addresses
+            .into_iter()
+            .zip(stdout.lines())
+            .map(|(address, printed)| {
+                // `<file>:<line>`, sometimes followed by ` (discriminator <n>)`
+                let line = printed.rsplit_once(':').unwrap().1;
+                let line = line.split_whitespace().next().unwrap().parse().unwrap();
+                let file = source.to_str().unwrap().to_string();
+                (address, Some(SourceLocation { file, line }))
+            })
             .collect()
     }
 
@@ -848,5 +964,111 @@ int main(int argc, char **argv) { return exported_fn(argc); }
             .collect();
         assert!(names.contains(&"kept_label".to_string()));
         assert!(!names.contains(&"ignored_label".to_string()));
+    }
+
+    #[test]
+    fn test_short_relocation_entry_size_skips_plt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (unstripped, _, _) = build(dir.path(), BUILD_ID);
+        let mut data = fs::read(&unstripped).unwrap();
+        let elf = object::read::elf::ElfFile64::<object::Endianness>::parse(&*data).unwrap();
+        let header = elf.elf_header();
+        let endian = elf.endian();
+        let index = elf.section_by_name(".rela.plt").unwrap().index().0 as u64;
+        let shdr = header.e_shoff(endian) + index * u64::from(header.e_shentsize(endian));
+        let entsize = (shdr + 56) as usize;
+        data[entsize..entsize + 8].copy_from_slice(&8u64.to_le_bytes());
+        let patched = dir.path().join("short_entsize");
+        fs::write(&patched, &data).unwrap();
+
+        let names: Vec<String> = table(&patched, &dir.path().join("debug"))
+            .into_iter()
+            .map(|(_, _, name)| name)
+            .collect();
+        assert!(names.contains(&"exported_fn".to_string()));
+        assert!(!names.iter().any(|name| name.ends_with("@plt")));
+    }
+
+    #[test]
+    fn test_source_lines_compile_variants() {
+        for flags in [
+            "-g -O1 -pie -fPIE", // PIE executable
+            "-g -O1 -no-pie",    // non-PIE executable
+            "-g -gz",            // compressed DWARF
+            "-g -gdwarf-4",      // DWARF 4
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let debug_file_dir = dir.path().join("debug");
+            let [source, binary] = ["prog.c", "prog"].map(|name| dir.path().join(name));
+            fs::write(&source, SOURCE).unwrap();
+            // Compile with a relative path to test joining it to the compile directory
+            let status = Command::new("cc")
+                .current_dir(dir.path())
+                .args(flags.split(' '))
+                .args(["-o", "prog", "prog.c"])
+                .status()
+                .unwrap();
+            assert!(status.success(), "cc {flags} failed");
+
+            // The debug info has the real path, so resolve any symlinks in the expected one
+            let source = fs::canonicalize(&source).unwrap();
+            assert_eq!(
+                resolved_locations(&binary, &debug_file_dir),
+                expected_locations(&binary, &debug_file_dir, &source),
+                "{flags}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_source_lines_from_debug_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let debug_file_dir = dir.path().join("debug");
+        let (unstripped, stripped, debug) = build(dir.path(), BUILD_ID);
+        place(&debug, &debug_file_dir, BUILD_ID);
+        assert_eq!(
+            resolved_locations(&stripped, &debug_file_dir),
+            expected_locations(
+                &unstripped,
+                &debug_file_dir,
+                &unstripped.with_file_name("prog.c")
+            )
+        );
+    }
+
+    #[test]
+    fn test_source_lines_from_debug_file_when_binary_has_symtab() {
+        let dir = tempfile::tempdir().unwrap();
+        let debug_file_dir = dir.path().join("debug");
+        let (unstripped, _, debug) = build(dir.path(), BUILD_ID);
+        place(&debug, &debug_file_dir, BUILD_ID);
+        // keeps .symtab, drops DWARF
+        let no_dwarf = dir.path().join("no_dwarf");
+        run(
+            "objcopy",
+            &[
+                "--strip-debug",
+                unstripped.to_str().unwrap(),
+                no_dwarf.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            resolved_locations(&no_dwarf, &debug_file_dir),
+            expected_locations(
+                &unstripped,
+                &debug_file_dir,
+                &unstripped.with_file_name("prog.c")
+            )
+        );
+    }
+
+    #[test]
+    fn test_source_lines_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let debug_file_dir = dir.path().join("debug");
+        let (unstripped, _, _) = build(dir.path(), BUILD_ID);
+        let data = fs::read(&unstripped).unwrap();
+        let elf_symbols = ElfSymbols::from_elf_data(&data, false, false, &debug_file_dir).unwrap();
+        assert!(elf_symbols.line_table.is_none());
     }
 }
