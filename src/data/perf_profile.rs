@@ -78,26 +78,16 @@ impl PerfProfileRaw {
 #[cfg(target_os = "linux")]
 impl CollectData for PerfProfileRaw {
     fn prepare_data_collector(&mut self, init_params: &InitParams) -> Result<()> {
-        // Load before spawning perf, so a load failure is fatal without leaving a perf child.
+        let on_cpu_profiler = self
+            .on_cpu_profiler
+            .insert(OnCpuProfiler::start(init_params)?);
+        // Start off-CPU after perf, so perf.data's mmap/exec records cover every off-CPU event.
         if init_params.collect_off_cpu {
-            self.off_cpu_profiler = Some(OffCpuProfiler::load(init_params)?);
-        }
-
-        let mut on_cpu_profiler = OnCpuProfiler::start(init_params)?;
-        if let Some(off_cpu) = self.off_cpu_profiler.as_mut() {
-            if let Err(e) = off_cpu.attach(&init_params.run_data_dir) {
+            let off_cpu_profiler = OffCpuProfiler::start(init_params).inspect_err(|_| {
                 // SIGTERM, not SIGKILL, so perf reaps its sleep child before exiting.
                 let _ = on_cpu_profiler.stop(Signal::SIGTERM);
-                return Err(e);
-            }
-        }
-        self.on_cpu_profiler = Some(on_cpu_profiler);
-        Ok(())
-    }
-
-    fn collect_data(&mut self, _init_params: &InitParams) -> Result<()> {
-        if let Some(off_cpu) = self.off_cpu_profiler.as_mut() {
-            off_cpu.collect();
+            })?;
+            self.off_cpu_profiler = Some(off_cpu_profiler);
         }
         Ok(())
     }
@@ -110,13 +100,10 @@ impl CollectData for PerfProfileRaw {
         // Stop off-CPU before perf, so perf.data's mmap/exec records cover every off-CPU event.
         let off_cpu_enabled = self.off_cpu_profiler.is_some();
         let off_cpu_result = self.off_cpu_profiler.take().and_then(|mut off_cpu| {
-            match off_cpu.finish(init_params) {
-                Ok(result) => Some(result),
-                Err(e) => {
-                    error!("Off-CPU eBPF profiling finish failed: {e:?}");
-                    None
-                }
-            }
+            off_cpu
+                .stop(init_params)
+                .inspect_err(|e| error!("Off-CPU eBPF profiling stop failed: {e:?}"))
+                .ok()
         });
 
         let signal = Signal::from_str(&init_params.end_signal).unwrap_or(Signal::SIGTERM);
