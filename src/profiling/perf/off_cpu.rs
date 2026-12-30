@@ -1,32 +1,42 @@
 #![cfg(target_os = "linux")]
 //! Off-CPU half of the perf profile collector: loads and attaches the eBPF
-//! program, drains the COUNTS map each interval into the on-disk event stream,
-//! and reads the stacks and counters at finish. Events are symbolized later, in
-//! `parser.rs`, during the chronological replay of perf.data.
+//! program, runs a process that drains the COUNTS map every second into the
+//! on-disk event stream, and reads the stacks and counters at stop. Events are
+//! symbolized later, in `parser.rs`, during the chronological replay of perf.data.
 
 use crate::data::common::utils::get_sub_process_duration_seconds;
 use crate::data::TimeEnum;
 use crate::data_collection::InitParams;
 use crate::ebpf::{preconditions, EbpfProgram};
+use crate::profiling::block_width_ms;
 use crate::profiling::perf::clock_ns;
-use crate::PDError;
-use anyhow::Result;
+use crate::{register_sub_process_pid, PDError};
+use anyhow::{ensure, Result};
 use aya::maps::{HashMap as AyaHashMap, PerCpuArray, StackTraceMap};
-use log::debug;
+use log::{debug, error, warn};
+use nix::sys::prctl;
+use nix::sys::signal::{self, SigSet, Signal};
+use nix::sys::time::TimeSpec;
+use nix::sys::wait::{waitpid, WaitStatus};
+use nix::unistd::{fork, getpid, getppid, ForkResult, Pid};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::mem::{offset_of, size_of, size_of_val};
 use std::os::unix::fs::OpenOptionsExt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Profile only this process (tgid); 0 profiles all processes.
 const OFF_CPU_TARGET_TGID: u32 = 0;
 /// Ignore off-CPU stretches (switch-out to switch-in) shorter than this; 0 keeps them all.
 const OFF_CPU_MIN_BLOCK_NS: u64 = 0;
 /// Keep the program running this long past the planned end, since work after the load (static
-/// data, a later prepare) delays the collection; finish cuts at the real collection end.
+/// data, a later prepare) delays the collection; stop() cuts at the real collection end.
 const OFF_CPU_STOP_BUFFER_S: u64 = 3;
+/// How often the process drains the maps in the eBPF program.
+const OFF_CPU_DRAIN_INTERVAL: Duration = Duration::from_secs(1);
 
 // Indices into the per-CPU `OFF_CPU_STATS` map, mirroring `OFF_CPU_STAT_*` in `off_cpu.h`.
 pub const OFF_CPU_STAT_START_UPDATE_FAILED: u32 = 0;
@@ -116,7 +126,7 @@ const _: () = assert!(size_of::<OffCpuStart>() == 48);
 
 unsafe impl aya::Pod for OffCpuStart {}
 
-/// What finish hands back: the off-CPU start, its bucket grid, both stack maps, and the
+/// What stop hands back: the off-CPU start, its bucket grid, both stack maps, and the
 /// counters.
 pub struct OffCpuCapture {
     pub start_time_ms: i64,
@@ -127,13 +137,13 @@ pub struct OffCpuCapture {
     pub stats: Vec<(&'static str, u64)>,
 }
 
-/// The off-CPU half of the merged perf collector: holds the eBPF handle and the events writer,
-/// drains the COUNTS map every interval, and reads the stacks and counters at finish.
+/// The off-CPU half of the merged perf collector: holds the eBPF handle and the events file, runs
+/// the drain process while recording, and reads the stacks and counters at stop.
 #[derive(Debug)]
 pub struct OffCpuProfiler {
     program: EbpfProgram,
-    writer: Option<BufWriter<fs::File>>,
-    peak_counts_entries: u64,
+    events_file: fs::File,
+    drain_process: Option<Pid>,
     bucket_ns: u64,
     stop_at_ns: u64,
     epoch_offset_ns: u64,
@@ -141,8 +151,8 @@ pub struct OffCpuProfiler {
 }
 
 impl OffCpuProfiler {
-    /// Check preconditions and load the eBPF program into the kernel without attaching it
-    pub fn load(init_params: &InitParams) -> Result<Self> {
+    /// Load and attach the eBPF program, and start the drain process.
+    pub fn start(init_params: &InitParams) -> Result<Self> {
         if !init_params.ebpf_enabled {
             return Err(PDError::DependencyError(
                 "Off-CPU eBPF profiling cannot run (eBPF collection disabled); drop --profile-off-cpu to profile on-CPU only"
@@ -152,8 +162,8 @@ impl OffCpuProfiler {
         }
         preconditions::warn_if_kallsyms_hidden();
 
-        // Ten off-CPU buckets per interval, so the COUNTS-key count stays bounded regardless of -i.
-        let bucket_ns = init_params.interval.saturating_mul(100_000_000);
+        // Off-CPU events have no rate limit, so buckets below 100 ms would store too many stacks.
+        let bucket_ns = block_width_ms(init_params).max(100) * 1_000_000;
         let stop_at_ns = clock_ns(libc::CLOCK_MONOTONIC).saturating_add(
             (get_sub_process_duration_seconds(init_params) + OFF_CPU_STOP_BUFFER_S)
                 .saturating_mul(1_000_000_000),
@@ -173,7 +183,7 @@ impl OffCpuProfiler {
                 Ok(program)
             });
 
-        let program = match loaded {
+        let mut program = match loaded {
             Ok(program) => program,
             Err(e) => {
                 debug!("Off-CPU eBPF load error: {e:?}");
@@ -195,55 +205,111 @@ impl OffCpuProfiler {
             }
         };
 
-        Ok(OffCpuProfiler {
-            program,
-            writer: None,
-            peak_counts_entries: 0,
-            bucket_ns,
-            stop_at_ns,
-            epoch_offset_ns,
-            start_time_ms: 0,
-        })
-    }
-
-    pub fn attach(&mut self, run_data_dir: &Path) -> Result<()> {
         let attach_failed = |e: anyhow::Error| -> anyhow::Error {
             PDError::DependencyError(format!(
                 "Off-CPU eBPF profiling cannot run (attach failed): {e:#}; drop --profile-off-cpu to profile on-CPU only"
             ))
             .into()
         };
-        self.program
+        let events_file = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(events_file_path(&init_params.run_data_dir))
+            .map_err(|e| attach_failed(e.into()))?;
+
+        let start_time_ms = (clock_ns(libc::CLOCK_REALTIME) / 1_000_000) as i64;
+        program
             .attach_function("aperf_off_cpu")
             .map_err(attach_failed)?;
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(events_file_path(run_data_dir))
-            .map_err(|e| attach_failed(e.into()))?;
-        self.writer = Some(BufWriter::new(file));
-        self.start_time_ms = (clock_ns(libc::CLOCK_REALTIME) / 1_000_000) as i64;
         debug!("Off-CPU eBPF profiling attached to sched:sched_switch.");
-        Ok(())
+
+        let mut profiler = OffCpuProfiler {
+            program,
+            events_file,
+            drain_process: None,
+            bucket_ns,
+            stop_at_ns,
+            epoch_offset_ns,
+            start_time_ms,
+        };
+        profiler.start_drain_process().map_err(attach_failed)?;
+        Ok(profiler)
     }
 
-    pub fn collect(&mut self) {
-        // The kernel only writes the current bucket, so drain two behind to avoid racing an in-flight update.
-        let cutoff = ((clock_ns(libc::CLOCK_MONOTONIC) + self.epoch_offset_ns) / self.bucket_ns)
-            .saturating_sub(2);
-        if let Err(e) = self
-            .drain_counts(cutoff)
-            .and_then(|drained| self.write_events(drained))
-        {
-            debug!("Off-CPU drain failed this tick: {e:?}");
+    /// Fork the process that drains the COUNTS map with constant intervals during collection.
+    fn start_drain_process(&mut self) -> Result<()> {
+        let aperf = getpid();
+        match unsafe { fork() }? {
+            ForkResult::Parent { child } => {
+                register_sub_process_pid(child.as_raw() as u32);
+                self.drain_process = Some(child);
+                Ok(())
+            }
+            ForkResult::Child => {
+                let result = catch_unwind(AssertUnwindSafe(|| self.drain_until_stopped(aperf)));
+                if let Ok(Err(e)) = &result {
+                    error!("Off-CPU drain process failed: {e:?}");
+                }
+                let failed = !matches!(result, Ok(Ok(())));
+                unsafe { libc::_exit(failed.into()) }
+            }
         }
     }
 
-    /// Detach, drain the remaining COUNTS entries, close threads still off-CPU, flush the events
-    /// file, and return the `OffCpuCapture`.
-    pub fn finish(&mut self, init_params: &InitParams) -> Result<OffCpuCapture> {
+    /// Drain every interval until stop() sends SIGTERM. Only run by the drain process.
+    fn drain_until_stopped(&mut self, aperf: Pid) -> Result<()> {
+        prctl::set_name(c"aperf_off_cpu")?;
+        // Blocked, so that no signal interrupts a drain and Ctrl-C is left to APerf.
+        SigSet::all().thread_block()?;
+        let mut stop_signal = SigSet::empty();
+        stop_signal.add(Signal::SIGTERM);
+        // Also stop when APerf dies.
+        prctl::set_pdeathsig(Signal::SIGTERM)?;
+        ensure!(getppid() == aperf, "APerf has already exited");
+
+        let mut next_drain = Instant::now() + OFF_CPU_DRAIN_INTERVAL;
+        loop {
+            let timeout = TimeSpec::from(next_drain.saturating_duration_since(Instant::now()));
+            let signal = unsafe {
+                libc::sigtimedwait(stop_signal.as_ref(), std::ptr::null_mut(), timeout.as_ref())
+            };
+            if signal == libc::SIGTERM {
+                break;
+            }
+
+            // The kernel only writes the current bucket, so drain two behind to avoid racing an in-flight update.
+            let cutoff = ((clock_ns(libc::CLOCK_MONOTONIC) + self.epoch_offset_ns)
+                / self.bucket_ns)
+                .saturating_sub(2);
+            if let Err(e) = self
+                .drain_counts(cutoff)
+                .and_then(|drained| self.write_events(drained))
+            {
+                debug!("Off-CPU drain failed this tick: {e:?}");
+            }
+
+            next_drain = (next_drain + OFF_CPU_DRAIN_INTERVAL).max(Instant::now());
+        }
+
+        Ok(())
+    }
+
+    /// Stop the drain process, detach, drain the remaining COUNTS entries, and close threads still
+    /// off-CPU.
+    pub fn stop(&mut self, init_params: &InitParams) -> Result<OffCpuCapture> {
+        if let Some(pid) = self.drain_process.take() {
+            signal::kill(pid, Signal::SIGTERM)?;
+            let status = waitpid(pid, None)?;
+            if !matches!(status, WaitStatus::Exited(_, 0)) {
+                warn!("The off-CPU drain process ended early, so the off-CPU profile may be incomplete: {status:?}");
+                // It may have died in the middle of a write, so cut the partial event.
+                let size = self.events_file.metadata()?.len();
+                self.events_file
+                    .set_len(size - size % size_of::<OffCpuEvent>() as u64)?;
+            }
+        }
+
         let _ = self.program.unload_function("aperf_off_cpu");
 
         // End at the real collection end, on the kernel's clock. The program stops at stop_at_ns,
@@ -295,11 +361,8 @@ impl OffCpuProfiler {
         if let Err(e) = self.write_events(drained) {
             debug!("Off-CPU final event write failed: {e:?}");
         }
-        if let Some(writer) = self.writer.as_mut() {
-            writer.flush()?;
-        }
 
-        // Stack ids are stable (no REUSE_STACKID), so one dump at finish resolves every event's ids.
+        // Stack ids are stable (no REUSE_STACKID), so one dump at stop resolves every event's ids.
         let dump_stacks = |name: &str| -> HashMap<u32, Vec<u64>> {
             self.program
                 .get_map::<StackTraceMap<_>>(name)
@@ -346,7 +409,6 @@ impl OffCpuProfiler {
             ("RUNNABLE", stat(OFF_CPU_STAT_RUNNABLE)),
             ("EVENTS_TOTAL", stat(OFF_CPU_STAT_EVENTS_TOTAL)),
             ("UNFINISHED", unfinished),
-            ("COUNTS_PEAK_ENTRIES", self.peak_counts_entries),
             ("KSTACK_TRACES_OCCUPANCY", kstacks.len() as u64),
             ("USTACK_TRACES_OCCUPANCY", ustacks.len() as u64),
             ("TOTAL_US", stat(OFF_CPU_STAT_TOTAL_NS) / 1000),
@@ -395,7 +457,6 @@ impl OffCpuProfiler {
         let mut counts: AyaHashMap<_, OffCpuKey, OffCpuValue> =
             self.program.get_map_mut("COUNTS")?;
         let keys: Vec<OffCpuKey> = counts.keys().flatten().collect();
-        self.peak_counts_entries = self.peak_counts_entries.max(keys.len() as u64);
         let mut drained = Vec::new();
         for key in keys {
             if key.bucket > drain_through_bucket {
@@ -410,14 +471,10 @@ impl OffCpuProfiler {
     }
 
     fn write_events(&mut self, mut events: Vec<OffCpuEvent>) -> Result<()> {
-        let writer = self
-            .writer
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("off-CPU events writer not open"))?;
         // Each drain window is disjoint from the next, so sorting per drain keeps the whole file
         // globally switch_in_ns-ordered for the streaming interleave at finish.
         events.sort_by_key(|event| event.value.switch_in_ns);
-        writer.write_all(unsafe {
+        self.events_file.write_all(unsafe {
             std::slice::from_raw_parts(events.as_ptr().cast(), size_of_val(events.as_slice()))
         })?;
         Ok(())

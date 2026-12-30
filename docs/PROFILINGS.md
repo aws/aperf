@@ -65,7 +65,7 @@ For off-CPU profiling (`--profile-off-cpu`), APerf also attaches an eBPF program
 
 APerf spawns a `perf record` process at the start of the recording period that runs for the collection duration. After the recording completes, APerf parses the collected samples, perform symbolications, and processes them into the format to be rendered as heatmap and flamegraphs in the report.
 
-When off-CPU profiling is enabled, APerf drains the eBPF map each interval and, at the end of the record, symbolizes the off-CPU stacks against the same process mappings as the on-CPU profile. They render as the `off_cpu` profiler (weighted by microseconds blocked) next to `cpu`. Threads still off-CPU when the recording ends are counted up to its end. The `off_cpu` timeline uses blocks of a tenth of the collection interval (100 ms at the default 1 s).
+When off-CPU profiling is enabled, APerf runs another process that drains the eBPF map every second. At the end of the record, APerf symbolizes the off-CPU stacks against the same process mappings as the on-CPU profile. They render as the `off_cpu` profiler (weighted by microseconds blocked) next to `cpu`. Threads still off-CPU when the recording ends are counted up to its end.
 
 ## Async-profiler
 
